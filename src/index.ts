@@ -307,7 +307,7 @@ async function setupRedditClient() {
 
   if (client.browserMode) {
     console.error(
-      "[Setup] Browser mode — public reads use Arctic Shift; account/private reads and explicit writes use auth-state.json.",
+      "[Setup] Browser mode — public content uses Arctic Shift; account access and writes (including auto-upvotes) use auth-state.json.",
     )
   } else if (client.keyless) {
     console.error("[Setup] Keyless mode — no OAuth credentials detected.")
@@ -421,7 +421,7 @@ Available capabilities:
 
 For write operations (posting, replying, editing, deleting), configure browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD.
 
-Browser mode reads public posts, comments, profiles, communities and search directly from Arctic Shift. Post search requires a subreddit; global search, live rankings and live flair templates are unavailable. Cookies are used only for account/private reads and explicit write authentication. Archive reads never auto-upvote and have no per-account seen state.
+Browser mode reads public posts, comments, profiles, communities and search directly from Arctic Shift. Post search requires a subreddit; global search, live rankings and live flair templates are unavailable. Cookies authenticate account/private reads and writes, including the configured auto-upvote on opening a post. With write authentication configured, get_reddit_post attempts to upvote archived posts too, so the account owner can see the reading history on Reddit. Voting failure does not block reading. Archive results do not contain current per-account seen/vote state.
 
 Seen-post tracking for live OAuth reads only: opening a post (get_reddit_post) auto-upvotes it. Subsequent browse_subreddit / get_top_posts calls mark upvoted posts with [SEEN]. When you encounter [SEEN] posts in a listing, skip them — they are posts you already read in a previous session. Use skip_seen=true to filter them out server-side, or simply do not open them again. If an entire subreddit returns only [SEEN] posts, move on to the next subreddit or page instead of re-reading old content.
 
@@ -778,10 +778,10 @@ ${commentSummaries}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
 server.addTool({
   name: "get_reddit_post",
   description:
-    "Get a single post by subreddit + post id: title, author, self-text or link content, score, upvote ratio, comment count, flair/flags, and an engagement analysis. Read-only; works without credentials via the Arctic Shift archive, which omits the score, upvote ratio, comment count and engagement analysis. Returns the post only — use get_post_comments for its comment thread. Do NOT use this to list a subreddit's posts (use browse_subreddit / get_top_posts) or to find posts by keyword (use search_reddit).",
+    "Get a single post by subreddit + post id: title, author, self-text or link content, score, upvote ratio, comment count, flair/flags, and an engagement analysis. Works without credentials via the Arctic Shift archive, which omits the score, upvote ratio, comment count and engagement analysis. With write authentication configured, opening a post also attempts to upvote it as a reading-history marker, including archived posts; voting failure does not block reading. Returns the post only — use get_post_comments for its comment thread. Do NOT use this to list a subreddit's posts (use browse_subreddit / get_top_posts) or to find posts by keyword (use search_reddit).",
   annotations: {
     title: "Get Reddit Post",
-    readOnlyHint: true,
+    readOnlyHint: false,
     openWorldHint: true,
   },
   parameters: z.object({
@@ -800,9 +800,9 @@ server.addTool({
       (err) => toolError(`Failed to get post: ${err.message}`),
       (post) => {
         const fromArchive = client.isArchiveResult(post)
-        // Auto-upvote on open: marks the post as [SEEN] in future listings.
-        // Fire-and-forget; errors are silently ignored (keyless / rate-limited / self-vote).
-        if (!fromArchive && post.liked !== true) {
+        // Auto-upvote is the account owner's reading-history marker, including archived posts.
+        // Archive listings cannot reflect its live vote state. Vote failures do not block reading.
+        if (client.writeAccessConfigured && post.liked !== true) {
           client.vote(`t3_${post.id}`, 1).catch(() => {})
         }
 

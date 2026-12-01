@@ -158,8 +158,9 @@ The server supports four authentication modes configured via `REDDIT_AUTH_MODE`:
 
 4. **browser** (this fork): Uses Cookie Editor/Playwright cookies from `auth-state.json`
    - Public reads go directly to Arctic Shift, with per-result archive provenance; no live public-read attempt
-   - Cookie account/private reads and explicit writes remain live and never fall back to the archive
-   - Browser authentication stays separate from the public read backend; no auto-upvotes for archive posts
+   - Cookie account/private reads and writes remain live and never fall back to the archive
+   - Opening an archived post still attempts an authenticated auto-upvote as the owner's reading-history marker; vote failure does not block reading
+   - Archive listings cannot reflect the account's current seen/vote state
    - No OAuth keys or username/password required when cookies are mounted
    - `get_me` uses `/api/me.json`; overview/saved resolve the cookie account
    - The status tool reports local cookie presence, not remote session validity

@@ -254,11 +254,13 @@ or Playwright storage state at `<working-directory>/auth-state.json` (Docker:
   home feeds, multireddits and live flair templates are not provided by this route.
   Ranked requests return newest archived posts with a notice; archive pagination
   uses its own timestamp cursors. Data and comments can lag or be missing.
-- Account/private reads and explicit writes still use browser cookies and never
+- Account/private reads and writes still use browser cookies and never
   substitute archive data for account results. `get_me` verifies the account live;
   expired/rejected cookies and write failures remain errors.
-- Opening an archived post does not auto-upvote it. Archive data does not establish
-  an account's current seen/vote state.
+- Opening an archived post also attempts to upvote it when write authentication is
+  configured, preserving the account owner's reading-history marker on Reddit.
+  Voting failure does not block reading. Archive listings do not establish an
+  account's current seen/vote state, so `skip_seen` cannot filter them.
 
 No OAuth keys or username/password are required for a mounted cookie session.
 The status tool reports the public archive source separately from local cookie

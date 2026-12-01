@@ -1,6 +1,10 @@
 import { readFileSync } from "node:fs"
 
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+import { Left, Right } from "functype"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest"
+
+import { HttpError } from "../client/errors"
+import { RedditClient } from "../client/reddit-client"
 
 const state = vi.hoisted(() => ({
   tools: new Map<string, { execute: (args: any) => Promise<any> }>(),
@@ -48,6 +52,10 @@ describe("browser-mode MCP tool registration", () => {
     state.fetch.mockReset()
   })
 
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   afterAll(() => {
     for (const listener of process.listeners("SIGINT")) {
       if (!originalInt.includes(listener)) process.removeListener("SIGINT", listener)
@@ -77,15 +85,39 @@ describe("browser-mode MCP tool registration", () => {
     expect(state.fetch.mock.calls[0][0]).toBe("https://www.reddit.com/api/save")
   })
 
-  it("labels an archived post, hides its stale stats and never auto-upvotes it", async () => {
+  it("labels an archived post, hides stale stats and auto-upvotes it as reading history", async () => {
+    const vote = vi.spyOn(RedditClient.prototype, "vote").mockResolvedValue(Right(undefined))
     const body = readFileSync(new URL("../client/__tests__/fixtures/arctic/posts-ids.json", import.meta.url), "utf8")
     state.fetch.mockResolvedValueOnce(new Response(body))
     const result = await state.tools.get("get_reddit_post")!.execute({ subreddit: "programming", post_id: "1xh15vv" })
     expect(result).toContain("**Archive mode**")
     expect(result).toContain("Not shown: the archive's scores")
     expect(result).not.toContain("## Engagement Analysis")
+    const post = JSON.parse(body).data[0]
+    expect(vote).toHaveBeenCalledWith(`t3_${post.id}`, 1)
     expect(state.fetch).toHaveBeenCalledTimes(1)
     expect(state.fetch.mock.calls[0][0]).toContain("arctic-shift.photon-reddit.com")
+  })
+
+  it.each(["denied", "rejected"])("still returns an archived post when its auto-upvote is %s", async (failure) => {
+    const vote = vi.spyOn(RedditClient.prototype, "vote")
+    if (failure === "denied") vote.mockResolvedValue(Left(new HttpError(403, "vote blocked")))
+    else vote.mockRejectedValue(new Error("network unavailable"))
+    const body = readFileSync(new URL("../client/__tests__/fixtures/arctic/posts-ids.json", import.meta.url), "utf8")
+    state.fetch.mockResolvedValueOnce(new Response(body))
+    const result = await state.tools.get("get_reddit_post")!.execute({ subreddit: "programming", post_id: "1xh15vv" })
+    expect(result).toContain("**Archive mode**")
+    expect(vote).toHaveBeenCalledTimes(1)
+  })
+
+  it("reads an archived post without trying to vote when cookies are missing", async () => {
+    state.hasAuth.mockReturnValue(false)
+    const vote = vi.spyOn(RedditClient.prototype, "vote")
+    const body = readFileSync(new URL("../client/__tests__/fixtures/arctic/posts-ids.json", import.meta.url), "utf8")
+    state.fetch.mockResolvedValueOnce(new Response(body))
+    const result = await state.tools.get("get_reddit_post")!.execute({ subreddit: "programming", post_id: "1xh15vv" })
+    expect(result).toContain("**Archive mode**")
+    expect(vote).not.toHaveBeenCalled()
   })
 
   it("names the archive even when a community listing is empty", async () => {
