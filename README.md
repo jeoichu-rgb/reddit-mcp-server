@@ -245,16 +245,24 @@ export REDDIT_BOT_FOOTER=$'\n\n---\n^(🤖 Custom bot footer text)'
 
 Set `REDDIT_AUTH_MODE=browser` and mount an existing Cookie Editor JSON export
 or Playwright storage state at `<working-directory>/auth-state.json` (Docker:
-`/app/auth-state.json`). Browser mode uses live Reddit with the cookie session;
-it does not require OAuth keys or Reddit username/password environment variables.
-Global search, account reads and writes use this session instead of the keyless
-archive. Account reads resolve identity from the cookie, not a stale username variable.
+`/app/auth-state.json`). Browser mode separates public data from account access:
 
-`test_reddit_mcp_server` reports browser cookies as loaded or missing and whether
-write authentication is configured. This is a local configuration check, not proof
-that the cookie is unexpired or that Reddit permits an action. Use `get_me` as a
-read-only live session check. Expired/blocked sessions return an authentication or
-HTTP error rather than silently switching to the archive.
+- Public posts, comments, user profiles, subreddit details and searches go **directly
+  to Arctic Shift**, without first contacting Reddit. Cookies/tokens are never sent
+  to the archive. Every result is labeled as archived, including empty results.
+- Post search requires one subreddit. Global post/user search, current rankings,
+  home feeds, multireddits and live flair templates are not provided by this route.
+  Ranked requests return newest archived posts with a notice; archive pagination
+  uses its own timestamp cursors. Data and comments can lag or be missing.
+- Account/private reads and explicit writes still use browser cookies and never
+  substitute archive data for account results. `get_me` verifies the account live;
+  expired/rejected cookies and write failures remain errors.
+- Opening an archived post does not auto-upvote it. Archive data does not establish
+  an account's current seen/vote state.
+
+No OAuth keys or username/password are required for a mounted cookie session.
+The status tool reports the public archive source separately from local cookie
+presence and configured write authentication; it does not verify remote permissions.
 
 ### ⚠️ Reddit API Changes (2026)
 

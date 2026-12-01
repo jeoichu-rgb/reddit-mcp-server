@@ -100,8 +100,11 @@ export class RedditClient {
   private readonly retry: RetryConfig
   private readonly rssClient: RssClient
   private readonly arctic: ArcticShiftClient
-  // Only unauthenticated modes use RSS and the archive; browser cookies use live Reddit.
+  // Unauthenticated modes use RSS/archive; browser mode uses archive public reads plus cookie account access.
   readonly keyless: boolean
+
+  // Per-result provenance: concurrent account/live/archive reads must not share a mode flag.
+  private readonly archivedResults = new WeakSet<object>()
 
   private readonly voteLimit: VoteRateLimitConfig
 
@@ -159,6 +162,75 @@ export class RedditClient {
   get writeAccessConfigured(): boolean {
     if (this.browserMode) return browserAuth.hasAuth()
     return !this.keyless && Boolean(this.username && this.password)
+  }
+
+  isArchiveResult(value: object): boolean {
+    return this.keyless || this.archivedResults.has(value)
+  }
+
+  private async archiveRead<T extends object>(
+    read: () => Promise<Either<RedditError, T>>,
+  ): Promise<Either<RedditError, T>> {
+    return (await read()).map((value) => {
+      this.archivedResults.add(value)
+      return value
+    })
+  }
+
+  private async archiveCursorRead<T extends object>(
+    after: string | undefined,
+    read: () => Promise<Either<RedditError, T>>,
+  ): Promise<Either<RedditError, T>> {
+    if (after !== undefined && !isArchiveCursor(after)) {
+      return Left(
+        new ValidationError(
+          "A Reddit pagination cursor cannot be used with the Arctic Shift archive. Retry without after.",
+        ),
+      )
+    }
+    return read()
+  }
+
+  private archiveListing(
+    subreddit: string,
+    sort: string,
+    limit: number,
+    after?: string,
+  ): Promise<Either<RedditError, Page<RedditPost>>> {
+    return this.archiveCursorRead(after, async () => {
+      const page = await this.arctic.listSubredditPosts(subreddit, limit, after)
+      return page.map((p) => ({
+        ...p,
+        notice:
+          sort === "new"
+            ? "Browser mode reads public content directly from Arctic Shift; these are the newest available archived posts."
+            : `Browser mode reads public content directly from Arctic Shift; these are the newest archived posts, not "${sort}" ranking. The ranking time filter is not applied.`,
+      }))
+    })
+  }
+
+  private archiveSearch(
+    query: string,
+    options: {
+      readonly subreddit?: string
+      readonly sort?: string
+      readonly timeFilter?: string
+      readonly limit?: number
+      readonly type?: string
+      readonly after?: string
+      readonly before?: string
+    },
+  ): Promise<Either<RedditError, Page<RedditPost>>> {
+    return this.archiveCursorRead(options.after, async () => {
+      if (options.before !== undefined) {
+        return Left(new ValidationError("Archive reads cannot use a Reddit before cursor. Retry without before."))
+      }
+      const type = options.type ?? "link"
+      const page = await this.keylessSearch(query, type, options)
+      return type === "sr" || options.sort === undefined || options.sort === "relevance"
+        ? page
+        : page.map((p) => withIgnoredSortNotice(p, options.sort))
+    })
   }
 
   private determineBaseUrl(): string {
@@ -544,6 +616,7 @@ export class RedditClient {
   }
 
   async getUser(username: string): Promise<Either<RedditError, RedditUser>> {
+    if (this.browserMode) return this.archiveRead(() => this.arctic.getUser(username))
     if (this.keyless) return this.arctic.getUser(username)
     const context = `Failed to get user info for ${username}`
     const attempt = await Try.async(async (): Promise<RedditUser> => {
@@ -679,6 +752,7 @@ export class RedditClient {
   }
 
   async getSubredditInfo(subredditName: string): Promise<Either<RedditError, RedditSubreddit>> {
+    if (this.browserMode) return this.archiveRead(() => this.arctic.getSubredditInfo(subredditName))
     if (this.keyless) return this.arctic.getSubredditInfo(subredditName)
     const context = `Failed to get subreddit info for ${subredditName}`
     const attempt = await Try.async(async (): Promise<RedditSubreddit> => {
@@ -695,6 +769,7 @@ export class RedditClient {
   }
 
   async getSubredditRules(subreddit: string): Promise<Either<RedditError, readonly RedditRule[]>> {
+    if (this.browserMode) return this.archiveRead(() => this.arctic.getSubredditRules(subreddit))
     if (this.keyless) return this.arctic.getSubredditRules(subreddit)
     const context = `Failed to get rules for r/${subreddit}`
     const attempt = await Try.async(async (): Promise<readonly RedditRule[]> => {
@@ -711,6 +786,12 @@ export class RedditClient {
   }
 
   async getPostFlairs(subreddit: string): Promise<Either<RedditError, readonly RedditFlair[]>> {
+    if (this.browserMode)
+      return Left(
+        new ValidationError(
+          "Arctic Shift does not provide live post flair templates. Public live reads are disabled in browser mode.",
+        ),
+      )
     if (this.keyless) return this.requiresOAuthError("get_post_flairs")
     const context = `Failed to get post flairs for r/${subreddit}`
     const attempt = await Try.async(async (): Promise<readonly RedditFlair[]> => {
@@ -737,6 +818,7 @@ export class RedditClient {
     limit: number = 10,
     after?: string,
   ): Promise<Either<RedditError, Page<RedditPost>>> {
+    if (this.browserMode) return this.archiveRead(() => this.archiveListing(subreddit, "top", limit, after))
     if (this.keyless) {
       return this.keylessListing(subreddit, "top", timeFilter, limit, after)
     }
@@ -778,6 +860,7 @@ export class RedditClient {
       return Left(new ValidationError(`Invalid sort "${sort}". Valid options are: ${validSorts.join(", ")}`))
     }
 
+    if (this.browserMode) return this.archiveRead(() => this.archiveListing(subreddit, sort, limit, after))
     if (this.keyless) {
       return this.keylessListing(subreddit, sort, timeFilter, limit, after)
     }
@@ -810,6 +893,7 @@ export class RedditClient {
   }
 
   async getPost(postId: string, subreddit?: string): Promise<Either<RedditError, RedditPost>> {
+    if (this.browserMode) return this.archiveRead(() => this.arctic.getPost(postId))
     if (this.keyless) return this.arctic.getPost(postId)
     const context = `Failed to get post with ID ${postId}`
 
@@ -840,6 +924,12 @@ export class RedditClient {
   }
 
   async getTrendingSubreddits(limit: number = 5): Promise<Either<RedditError, readonly string[]>> {
+    if (this.browserMode)
+      return Left(
+        new ValidationError(
+          "Arctic Shift does not provide current trending subreddits. Use a named subreddit to browse archived posts.",
+        ),
+      )
     if (this.keyless) return this.requiresOAuthError("get_trending_subreddits")
     const params = new URLSearchParams({ limit: limit.toString() })
     const context = `Failed to get trending subreddits`
@@ -1252,6 +1342,7 @@ export class RedditClient {
     } = {},
   ): Promise<Either<RedditError, Page<RedditPost>>> {
     const { subreddit, sort = "relevance", timeFilter = "all", limit = 25, type = "link", after, before } = options
+    if (this.browserMode) return this.archiveRead(() => this.archiveSearch(query, options))
     if (this.keyless) {
       const page = await this.keylessSearch(query, type, { subreddit, limit, after, timeFilter })
       // "relevance" is the tool's default, so it isn't flagged; the tool header names the archive order instead.
@@ -1301,6 +1392,7 @@ export class RedditClient {
       readonly limit?: number
     } = {},
   ): Promise<Either<RedditError, PostComments>> {
+    if (this.browserMode) return this.archiveRead(() => this.arctic.getPostComments(postId, options.limit))
     if (this.keyless) return this.arctic.getPostComments(postId, options.limit)
     const { sort = "best", limit = 100 } = options
     const params = new URLSearchParams({
@@ -1338,6 +1430,7 @@ export class RedditClient {
     linkId: string,
     commentIds: readonly string[],
   ): Promise<Either<RedditError, readonly RedditComment[]>> {
+    if (this.browserMode) return this.archiveRead(() => this.arctic.getComments(commentIds))
     if (this.keyless) return this.arctic.getComments(commentIds)
     const context = `Failed to expand comments for ${linkId}`
 
@@ -1371,11 +1464,20 @@ export class RedditClient {
       readonly after?: string
     } = {},
   ): Promise<Either<RedditError, Page<RedditPost>>> {
+    if (this.browserMode)
+      return this.archiveRead(() =>
+        this.archiveCursorRead(options.after, async () =>
+          (await this.arctic.getUserPosts(username, options.limit, options.after)).map((p) =>
+            withIgnoredSortNotice(p, options.sort),
+          ),
+        ),
+      )
     if (this.keyless) {
       const page = await this.arctic.getUserPosts(username, options.limit, options.after)
       return page.map((p) => withIgnoredSortNotice(p, options.sort))
     }
     const { sort = "new", timeFilter = "all", limit = 25, after } = options
+
     const params = new URLSearchParams({
       sort,
       t: timeFilter,
@@ -1412,11 +1514,20 @@ export class RedditClient {
       readonly after?: string
     } = {},
   ): Promise<Either<RedditError, Page<RedditComment>>> {
+    if (this.browserMode)
+      return this.archiveRead(() =>
+        this.archiveCursorRead(options.after, async () =>
+          (await this.arctic.getUserComments(username, options.limit, options.after)).map((p) =>
+            withIgnoredSortNotice(p, options.sort),
+          ),
+        ),
+      )
     if (this.keyless) {
       const page = await this.arctic.getUserComments(username, options.limit, options.after)
       return page.map((p) => withIgnoredSortNotice(p, options.sort))
     }
     const { sort = "new", timeFilter = "all", limit = 25, after } = options
+
     const params = new URLSearchParams({
       sort,
       t: timeFilter,

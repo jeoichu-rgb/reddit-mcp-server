@@ -38,15 +38,15 @@ describe("browser-cookie authentication", () => {
     vi.restoreAllMocks()
   })
 
-  it("searches all of Reddit using cookies instead of requiring a subreddit", async () => {
-    fetchMock.mockResolvedValue(new Response(JSON.stringify(listing)))
-    const result = await client.searchReddit("vps")
-    expect(result.isRight()).toBe(true)
+  it("reads public search directly from the archive without sending cookies", async () => {
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: [] })))
+    const page = (await client.searchReddit("vps", { subreddit: "selfhosted" })).orThrow()
+    expect(page.source).toBe("arctic")
     expect(client.keyless).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const [url, options] = fetchMock.mock.calls[0]
-    expect(url).toContain("https://www.reddit.com/search.json?")
-    expect(options.headers.Cookie).toBe("reddit_session=fixture")
+    expect(url).toContain("https://arctic-shift.photon-reddit.com/api/posts/search?")
+    expect(options.headers.Cookie).toBeUndefined()
     expect(options.headers.Authorization).toBeUndefined()
   })
 
@@ -105,10 +105,9 @@ describe("browser-cookie authentication", () => {
     expect(client.writeAccessConfigured).toBe(false)
   })
 
-  it("blocks reads and writes before any request when the cookie file is missing", async () => {
+  it("blocks writes before any request when the cookie file is missing", async () => {
     vi.mocked(browserAuth.hasAuth).mockReturnValue(false)
     expect(client.writeAccessConfigured).toBe(false)
-    expect((await client.searchReddit("vps")).isLeft()).toBe(true)
     expect((await client.saveContent("post1")).isLeft()).toBe(true)
     expect(fetchMock).not.toHaveBeenCalled()
   })
@@ -118,19 +117,18 @@ describe("browser-cookie authentication", () => {
     expect((await client.getMe()).isLeft()).toBe(true)
   })
 
-  it("surfaces Reddit's 403 instead of silently falling back to the archive", async () => {
-    fetchMock.mockResolvedValue(new Response("forbidden", { status: 403 }))
+  it("explains that the archive cannot search all of Reddit without making a request", async () => {
     const result = await client.searchReddit("vps")
     expect(result.isLeft()).toBe(true)
-    if (result.isLeft()) expect(result.value._tag).toBe("HttpError")
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+    if (result.isLeft()) expect(result.value.message).toContain("cannot search all of Reddit")
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it("retries a 401 using refreshed cookies without an OAuth Authorization header", async () => {
     const invalidate = vi.spyOn(browserAuth, "invalidateCache")
     fetchMock.mockResolvedValueOnce(new Response("expired", { status: 401 }))
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify(listing)))
-    expect((await client.searchReddit("vps")).isRight()).toBe(true)
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ data: profile })))
+    expect((await client.getMe()).isRight()).toBe(true)
     expect(invalidate).toHaveBeenCalledTimes(1)
     expect(fetchMock.mock.calls[1][1].headers.Cookie).toBe("reddit_session=fixture")
     expect(fetchMock.mock.calls[1][1].headers.Authorization).toBeUndefined()

@@ -122,9 +122,9 @@ function sourceDisclaimer(page: Page<unknown>): string {
   return page.source === "arctic" ? `${notice}${ARCHIVE_DISCLAIMER}` : notice
 }
 
-// Footer for single-item tools, which carry no page source: keyless reads come from the archive.
-function archiveDisclaimer(client: { readonly keyless: boolean }): string {
-  return client.keyless ? ARCHIVE_DISCLAIMER : ""
+// Provenance belongs to each result, including browser-mode archive reads and empty arrays.
+function archiveDisclaimer(client: { isArchiveResult(value: object): boolean }, value: object): string {
+  return client.isArchiveResult(value) ? ARCHIVE_DISCLAIMER : ""
 }
 
 // Score and comment lines for a listed post. RSS has no stats and archive stats lag, so both omit them.
@@ -306,7 +306,9 @@ async function setupRedditClient() {
   }
 
   if (client.browserMode) {
-    console.error("[Setup] Browser cookie mode — live Reddit requests use auth-state.json; no OAuth keys required.")
+    console.error(
+      "[Setup] Browser mode — public reads use Arctic Shift; account/private reads and explicit writes use auth-state.json.",
+    )
   } else if (client.keyless) {
     console.error("[Setup] Keyless mode — no OAuth credentials detected.")
     console.error("[Setup] Reads come from RSS feeds (ranked listings, until Reddit retires them 2026-11-13)")
@@ -419,7 +421,9 @@ Available capabilities:
 
 For write operations (posting, replying, editing, deleting), configure browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD.
 
-Seen-post tracking: opening a post (get_reddit_post) auto-upvotes it. Subsequent browse_subreddit / get_top_posts calls mark upvoted posts with [SEEN]. When you encounter [SEEN] posts in a listing, skip them — they are posts you already read in a previous session. Use skip_seen=true to filter them out server-side, or simply do not open them again. If an entire subreddit returns only [SEEN] posts, move on to the next subreddit or page instead of re-reading old content.
+Browser mode reads public posts, comments, profiles, communities and search directly from Arctic Shift. Post search requires a subreddit; global search, live rankings and live flair templates are unavailable. Cookies are used only for account/private reads and explicit write authentication. Archive reads never auto-upvote and have no per-account seen state.
+
+Seen-post tracking for live OAuth reads only: opening a post (get_reddit_post) auto-upvotes it. Subsequent browse_subreddit / get_top_posts calls mark upvoted posts with [SEEN]. When you encounter [SEEN] posts in a listing, skip them — they are posts you already read in a previous session. Use skip_seen=true to filter them out server-side, or simply do not open them again. If an entire subreddit returns only [SEEN] posts, move on to the next subreddit or page instead of re-reading old content.
 
 IMPORTANT - Reddit Responsible Builder Policy compliance:
 - Data retrieved via these tools must NOT be used for AI model training without Reddit's written approval
@@ -475,10 +479,19 @@ server.addTool({
       () => "Unknown",
       (c) =>
         c.browserMode
-          ? `Reddit browser cookies (${browserAuth.hasAuth() ? "loaded" : "missing"}; session not verified)`
+          ? "Arctic Shift archive (public content)"
           : c.keyless
             ? "Keyless (RSS feeds + Arctic Shift archive; scores lag)"
             : "Reddit API (OAuth)",
+    )}
+- Account Authentication: ${client.fold(
+      () => "Unknown",
+      (c) =>
+        c.browserMode
+          ? `Browser cookies (${browserAuth.hasAuth() ? "loaded" : "missing"}; session not verified)`
+          : c.keyless
+            ? "Not configured"
+            : "OAuth",
     )}
 - Write Access: ${hasWriteAccess} ${hasWriteAccess === "✓" ? "Configured (not a live permission check)" : "Read-only mode"}
 - Version: ${VERSION}
@@ -509,6 +522,7 @@ server.addTool({
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to get user info: ${err.message}`),
       (user) => {
+        const fromArchive = client.isArchiveResult(user)
         const formattedUser = formatUserInfo(user)
 
         return `# User Information: u/${formattedUser.username}
@@ -519,8 +533,8 @@ server.addTool({
   - Comment Karma: ${formattedUser.karma.commentKarma.toLocaleString()}
   - Post Karma: ${formattedUser.karma.postKarma.toLocaleString()}
   - Total Karma: ${formattedUser.karma.totalKarma.toLocaleString()}
-- Account Status: ${client.keyless ? "Unknown (not in the archive)" : formattedUser.accountStatus.join(", ")}
-- Account Created: ${client.keyless && user.createdUtc === 0 ? "Unknown (no archived activity)" : formattedUser.accountCreated}
+- Account Status: ${fromArchive ? "Unknown (not in the archive)" : formattedUser.accountStatus.join(", ")}
+- Account Created: ${fromArchive && user.createdUtc === 0 ? "Unknown (no archived activity)" : formattedUser.accountCreated}
 - Profile URL: ${formattedUser.profileUrl}
 
 ## Activity Analysis
@@ -528,8 +542,8 @@ server.addTool({
 
 ## Recommendations
 - ${formattedUser.recommendations.replace(/\n {2}- /g, "\n- ")}${
-          client.keyless ? "\n\n> Account Created is estimated from the user's first archived post or comment." : ""
-        }${archiveDisclaimer(client)}`
+          fromArchive ? "\n\n> Account Created is estimated from the user's first archived post or comment." : ""
+        }${archiveDisclaimer(client, user)}`
       },
     )
   },
@@ -666,7 +680,7 @@ server.addTool({
       (page) => {
         const posts = page.items
         if (posts.length === 0) {
-          return `No posts found for u/${args.username} with the specified filters.`
+          return `No posts found for u/${args.username} with the specified filters.${sourceDisclaimer(page)}`
         }
 
         const postSummaries = posts
@@ -733,7 +747,7 @@ server.addTool({
       (page) => {
         const comments = page.items
         if (comments.length === 0) {
-          return `No comments found for u/${args.username} with the specified filters.`
+          return `No comments found for u/${args.username} with the specified filters.${sourceDisclaimer(page)}`
         }
 
         const commentSummaries = comments
@@ -785,9 +799,10 @@ server.addTool({
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to get post: ${err.message}`),
       (post) => {
+        const fromArchive = client.isArchiveResult(post)
         // Auto-upvote on open: marks the post as [SEEN] in future listings.
         // Fire-and-forget; errors are silently ignored (keyless / rate-limited / self-vote).
-        if (!client.keyless && post.liked !== true) {
+        if (!fromArchive && post.liked !== true) {
           client.vote(`t3_${post.id}`, 1).catch(() => {})
         }
 
@@ -805,7 +820,7 @@ ${formattedPost.content}
 
 ## Stats
 ${
-  client.keyless
+  fromArchive
     ? "- Not shown: the archive's scores and comment counts lag, and are often 0 or 1 on recent posts."
     : `- Score: ${formattedPost.stats.score.toLocaleString()}
 - Upvote Ratio: ${(formattedPost.stats.upvoteRatio * 100).toFixed(1)}%
@@ -823,9 +838,9 @@ ${
 
 ${
   // The analysis reads the same lagging stats, so archive mode leaves it out.
-  client.keyless ? "" : `## Engagement Analysis\n- ${formattedPost.engagementAnalysis.replace(/\n {2}- /g, "\n- ")}\n\n`
+  fromArchive ? "" : `## Engagement Analysis\n- ${formattedPost.engagementAnalysis.replace(/\n {2}- /g, "\n- ")}\n\n`
 }## Best Time to Engage
-${formattedPost.bestTimeToEngage}${archiveDisclaimer(client)}`
+${formattedPost.bestTimeToEngage}${archiveDisclaimer(client, post)}`
       },
     )
   },
@@ -834,7 +849,7 @@ ${formattedPost.bestTimeToEngage}${archiveDisclaimer(client)}`
 server.addTool({
   name: "get_top_posts",
   description:
-    "Get the top-scoring posts from a subreddit — or from the authenticated home feed if no subreddit is given — within a time window (hour…all). Read-only; works without credentials via RSS (titles and links only, no scores); if RSS fails, it falls back to the Arctic Shift archive's newest posts, which have no ranking. Returns a page of posts plus an `after` cursor. This is a shortcut for the 'top' sort; use browse_subreddit for hot/new/rising/controversial, or search_reddit to find posts by keyword.",
+    "Get the top-scoring posts from a subreddit — or from the authenticated home feed if no subreddit is given — within a time window (hour…all). Read-only. Browser mode reads the newest available archived posts directly from Arctic Shift; live ranking and ranking time filters are unavailable. Other modes work without credentials via RSS (titles and links only, no scores); if RSS fails, it falls back to the Arctic Shift archive's newest posts, which have no ranking. Returns a page of posts plus an `after` cursor. This is a shortcut for the 'top' sort; use browse_subreddit for hot/new/rising/controversial, or search_reddit to find posts by keyword.",
   annotations: {
     title: "Get Top Posts",
     readOnlyHint: true,
@@ -860,7 +875,7 @@ server.addTool({
       .boolean()
       .default(false)
       .describe(
-        "When true, filter out posts you have already upvoted (opened via get_reddit_post). Useful for catching up on new content only.",
+        "When true, filter out posts you have already upvoted (opened via get_reddit_post). Useful for catching up on new content only. Ignored for archive results, which have no account seen state.",
       ),
   }),
   execute: async (args) => {
@@ -870,15 +885,16 @@ server.addTool({
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to get top posts: ${err.message}`),
       (page) => {
-        const posts = args.skip_seen ? page.items.filter((p) => p.liked !== true) : page.items
+        const filterSeen = args.skip_seen && page.source !== "arctic"
+        const posts = filterSeen ? page.items.filter((p) => p.liked !== true) : page.items
         if (posts.length === 0) {
           const location = Option(args.subreddit).fold(
             () => "home feed",
             (sr) => `r/${sr}`,
           )
-          return args.skip_seen
-            ? `All posts in ${location} for the specified time period have been seen. Try a different time range or the next page.`
-            : `No posts found in ${location} for the specified time period.`
+          return filterSeen
+            ? `All posts in ${location} for the specified time period have been seen. Try a different time range or the next page.${sourceDisclaimer(page)}`
+            : `No posts found in ${location} for the specified time period.${sourceDisclaimer(page)}`
         }
 
         const postSummaries = posts
@@ -893,7 +909,11 @@ server.addTool({
           () => "Home Feed",
           (sr) => `r/${sr}`,
         )
-        return `# Top Posts from ${location} (${args.time_filter})
+        const heading =
+          page.source === "arctic"
+            ? `Archived Posts from ${location}`
+            : `Top Posts from ${location} (${args.time_filter})`
+        return `# ${heading}
 
 ${postSummaries}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
       },
@@ -904,7 +924,7 @@ ${postSummaries}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
 server.addTool({
   name: "browse_subreddit",
   description:
-    "Browse a subreddit — or the authenticated home feed when no subreddit is given — by sort order: hot, new, top, rising, or controversial. Read-only; works without credentials via RSS (titles and links only, no scores); if RSS fails, it falls back to the Arctic Shift archive's newest posts, which have no ranking. `time_filter` applies only to the top and controversial sorts. Returns a page of posts plus an `after` cursor. Use get_top_posts as a shortcut for the top sort, or search_reddit to find posts by keyword rather than by feed order.",
+    "Browse a subreddit — or the authenticated home feed when no subreddit is given — by sort order: hot, new, top, rising, or controversial. Read-only. Browser mode reads the newest available archived posts directly from Arctic Shift; live ranking and ranking time filters are unavailable. Other modes work without credentials via RSS (titles and links only, no scores); if RSS fails, it falls back to the Arctic Shift archive's newest posts, which have no ranking. `time_filter` applies only to the top and controversial sorts. Returns a page of posts plus an `after` cursor. Use get_top_posts as a shortcut for the top sort, or search_reddit to find posts by keyword rather than by feed order.",
   annotations: {
     title: "Browse Subreddit",
     readOnlyHint: true,
@@ -936,7 +956,7 @@ server.addTool({
       .boolean()
       .default(false)
       .describe(
-        "When true, filter out posts you have already upvoted (opened via get_reddit_post). Useful for catching up on new content only.",
+        "When true, filter out posts you have already upvoted (opened via get_reddit_post). Useful for catching up on new content only. Ignored for archive results, which have no account seen state.",
       ),
   }),
   execute: async (args) => {
@@ -952,15 +972,16 @@ server.addTool({
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to browse subreddit: ${err.message}`),
       (page) => {
-        const posts = args.skip_seen ? page.items.filter((p) => p.liked !== true) : page.items
+        const filterSeen = args.skip_seen && page.source !== "arctic"
+        const posts = filterSeen ? page.items.filter((p) => p.liked !== true) : page.items
         const location = Option(args.subreddit).fold(
           () => "home feed",
           (sr) => `r/${sr}`,
         )
         if (posts.length === 0) {
-          return args.skip_seen
-            ? `All posts in ${location} have been seen. Try the next page or a different sort.`
-            : `No posts found in ${location}.`
+          return filterSeen
+            ? `All posts in ${location} have been seen. Try the next page or a different sort.${sourceDisclaimer(page)}`
+            : `No posts found in ${location}.${sourceDisclaimer(page)}`
         }
 
         const postSummaries = posts
@@ -973,7 +994,11 @@ server.addTool({
 
         const timeSuffix = args.sort === "top" || args.sort === "controversial" ? `, ${args.time_filter}` : ""
         const heading = location === "home feed" ? "Home Feed" : location
-        return `# ${args.sort} posts from ${heading} (${args.sort}${timeSuffix})
+        const title =
+          page.source === "arctic"
+            ? `Archived posts from ${heading}`
+            : `${args.sort} posts from ${heading} (${args.sort}${timeSuffix})`
+        return `# ${title}
 
 ${postSummaries}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
       },
@@ -1033,7 +1058,7 @@ ${formattedSubreddit.description.full}
 - ${formattedSubreddit.communityAnalysis.replace(/\n {2}- /g, "\n- ")}
 
 ## Engagement Tips
-- ${formattedSubreddit.engagementTips.replace(/\n {2}- /g, "\n- ")}${archiveDisclaimer(client)}`
+- ${formattedSubreddit.engagementTips.replace(/\n {2}- /g, "\n- ")}${archiveDisclaimer(client, subreddit)}`
       },
     )
   },
@@ -1059,7 +1084,7 @@ server.addTool({
       (err) => toolError(`Failed to get subreddit rules: ${err.message}`),
       (rules) => {
         if (rules.length === 0) {
-          return `r/${args.subreddit_name} has no listed subreddit-specific rules.`
+          return `r/${args.subreddit_name} has no listed subreddit-specific rules.${archiveDisclaimer(client, rules)}`
         }
 
         const ruleList = rules
@@ -1072,7 +1097,7 @@ server.addTool({
 
         return `# Posting Rules for r/${args.subreddit_name}
 
-${ruleList}${archiveDisclaimer(client)}`
+${ruleList}${archiveDisclaimer(client, rules)}`
       },
     )
   },
@@ -1081,7 +1106,7 @@ ${ruleList}${archiveDisclaimer(client)}`
 server.addTool({
   name: "get_post_flairs",
   description:
-    "List a subreddit's selectable link flairs (flair text + flair_id) for use with create_post. Read-only, but requires browser cookies or OAuth user credentials; many subreddits expose flairs only to members, so this can 403 or return empty without credentials. Pass a returned flair_id (and flair_text for text-editable flairs) to create_post. For the subreddit's posting rules use get_subreddit_rules instead.",
+    "List a subreddit's selectable link flairs (flair text + flair_id) for use with create_post. Unavailable in browser archive mode. Read-only, but requires browser cookies or OAuth user credentials; many subreddits expose flairs only to members, so this can 403 or return empty without credentials. Pass a returned flair_id (and flair_text for text-editable flairs) to create_post. For the subreddit's posting rules use get_subreddit_rules instead.",
   annotations: {
     title: "Get Post Flairs",
     readOnlyHint: true,
@@ -1121,7 +1146,7 @@ Pass the desired \`flair_id\` to \`create_post\`.`
 server.addTool({
   name: "get_trending_subreddits",
   description:
-    "Get the subreddits Reddit is currently featuring as trending/popular. Read-only, no parameters; requires browser cookies or OAuth credentials. Returns a list of subreddit names that changes through the day (cached briefly server-side). To find subreddits by keyword instead of by trend, use search_reddit with type='sr'.",
+    "Get the subreddits Reddit is currently featuring as trending/popular. Unavailable in browser archive mode. Read-only, no parameters; requires browser cookies or OAuth credentials. Returns a list of subreddit names that changes through the day (cached briefly server-side). To find subreddits by keyword instead of by trend, use search_reddit with type='sr'.",
   annotations: {
     title: "Get Trending Subreddits",
     readOnlyHint: true,
@@ -1145,7 +1170,7 @@ ${trendingSubreddits.map((subreddit, index) => `${index + 1}. r/${subreddit}`).j
 server.addTool({
   name: "search_reddit",
   description:
-    "Search Reddit for posts — or subreddits/users via `type` — optionally scoped to one subreddit, with sort and time filters. Read-only. Without credentials it uses the Arctic Shift archive, which needs `subreddit` for post search, matches subreddit names by prefix, cannot search users, and omits scores and comment counts. Returns a page of results (title, subreddit, author, score, comments, link) plus an `after` cursor for paging. Use this to find content by keyword; use browse_subreddit / get_top_posts to list a known subreddit's feed instead.",
+    "Search Reddit for posts — or subreddits/users via `type` — optionally scoped to one subreddit, with sort and time filters. Read-only. Browser-mode public reads go directly to the Arctic Shift archive and name the source. Without credentials it uses the Arctic Shift archive, which needs `subreddit` for post search, matches subreddit names by prefix, cannot search users, and omits scores and comment counts. Returns a page of results (title, subreddit, author, score, comments, link) plus an `after` cursor for paging. Use this to find content by keyword; use browse_subreddit / get_top_posts to list a known subreddit's feed instead.",
   annotations: {
     title: "Search Reddit",
     readOnlyHint: true,
@@ -1161,7 +1186,7 @@ server.addTool({
       .string()
       .optional()
       .describe(
-        "Restrict results to this subreddit, without the r/ prefix (e.g. 'python'). Omit to search all of Reddit.",
+        "Restrict results to this subreddit, without the r/ prefix (e.g. 'python'). Omit to search all of Reddit with registered OAuth; archive reads require a subreddit.",
       ),
     sort: z
       .enum(["relevance", "hot", "top", "new", "comments"])
@@ -1208,7 +1233,7 @@ server.addTool({
             () => "",
             (sr) => ` in r/${sr}`,
           )
-          return `No results found for "${args.query}"${searchLocation}.`
+          return `No results found for "${args.query}"${searchLocation}.${sourceDisclaimer(page)}`
         }
 
         const searchResults = posts
@@ -1624,9 +1649,11 @@ server.addTool({
 
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to get comments: ${err.message}`),
-      ({ post, comments, moreIds }) => {
+      (thread) => {
+        const fromArchive = client.isArchiveResult(thread)
+        const { post, comments, moreIds } = thread
         // Archive scores and counts lag, so the keyless header leaves them out.
-        const statsLine = client.keyless
+        const statsLine = fromArchive
           ? ""
           : `- Score: ${post.score.toLocaleString()} | Comments: ${post.numComments.toLocaleString()}\n`
         const header = `# Comments for: ${post.title}
@@ -1639,7 +1666,7 @@ ${statsLine}- Posted: ${new Date(post.createdUtc * 1000).toLocaleString()}
 `
 
         if (comments.length === 0) {
-          return `${header}No comments found for this post.`
+          return `${header}No comments found for this post.${archiveDisclaimer(client, thread)}`
         }
 
         const commentSummaries = comments
@@ -1662,9 +1689,9 @@ ${comment.body}
             ? `\n\n**${moreIds.length} more comments are collapsed.** Expand them with get_more_comments: link_id="t3_${post.id}", comment_ids=${JSON.stringify(moreIds.slice(0, 100))}${moreIds.length > 100 ? " (first 100 shown)" : ""}`
             : ""
         const sortNote =
-          client.keyless && args.sort !== "best" ? `\n\n> sort="${args.sort}" is not applied to archive comments.` : ""
+          fromArchive && args.sort !== "best" ? `\n\n> sort="${args.sort}" is not applied to archive comments.` : ""
 
-        return header + commentSummaries + moreHint + sortNote + archiveDisclaimer(client)
+        return header + commentSummaries + moreHint + sortNote + archiveDisclaimer(client, thread)
       },
     )
   },
@@ -1698,7 +1725,7 @@ server.addTool({
       (err) => toolError(`Failed to expand comments: ${err.message}`),
       (comments) => {
         if (comments.length === 0) {
-          return "No additional comments were returned for those ids."
+          return `No additional comments were returned for those ids.${archiveDisclaimer(client, comments)}`
         }
 
         const commentList = comments
@@ -1715,7 +1742,7 @@ server.addTool({
 
         return `# Expanded Comments (${comments.length})
 
-${commentList}${archiveDisclaimer(client)}`
+${commentList}${archiveDisclaimer(client, comments)}`
       },
     )
   },
