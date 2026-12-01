@@ -31,7 +31,7 @@ Tools marked **keyless** work without OAuth credentials via RSS and/or the Arcti
 
 ### Write Tools (User Credentials Required)
 
-**IMPORTANT**: These tools require both REDDIT_USERNAME and REDDIT_PASSWORD to be configured.
+**IMPORTANT**: These tools require browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD.
 
 - `create_post` - Create a new post in a subreddit (text or link); accepts optional `flair_id`/`flair_text` (from `get_post_flairs`)
 - `reply_to_post` - Post a reply to an existing Reddit post or comment
@@ -140,7 +140,7 @@ pnpm lint:fix
 
 **Reddit is closing its public API.** Its own posts of 2026-09-30 set the dates ([r/redditdev](https://www.reddit.com/r/redditdev/comments/1wubcvf/), [r/modnews](https://www.reddit.com/r/modnews/comments/1wubgvt/)): no new API access requests from 2026-10-31; RSS feeds end 2026-11-13; API access starts closing for unregistered apps on 2027-01-12; public API access closes for everyone in March 2027. When that happens, the OAuth path and every write tool stop working. Arctic Shift [collects its data through Reddit's API](https://github.com/ArthurHeitmann/arctic_shift/blob/master/file_content_explanations.md), so the keyless archive may stop getting new posts then too. README.md's "Reddit is closing its public API" section is the user-facing version; keep the two in step.
 
-The server supports three authentication modes configured via `REDDIT_AUTH_MODE`:
+The server supports four authentication modes configured via `REDDIT_AUTH_MODE`:
 
 1. **auto (default)**: Uses OAuth when credentials are provided, keyless mode otherwise
    - With REDDIT_CLIENT_ID + REDDIT_CLIENT_SECRET: full API access at 60-100 req/min
@@ -156,9 +156,15 @@ The server supports three authentication modes configured via `REDDIT_AUTH_MODE`
    - Behaves identically to `auto` without credentials
    - Emits deprecation warning at startup
 
+4. **browser** (this fork): Uses Cookie Editor/Playwright cookies from `auth-state.json`
+   - Uses live `www.reddit.com` JSON endpoints; never marks browser mode as keyless
+   - No OAuth keys or username/password required when cookies are mounted
+   - `get_me` uses `/api/me.json`; overview/saved resolve the cookie account
+   - The status tool reports local cookie presence, not remote session validity
+
 **Write operations** (create_post, reply_to_post, edit_post, edit_comment, save_content, unsave_content, delete_post, delete_comment):
 
-- Require REDDIT_USERNAME and REDDIT_PASSWORD in **any** mode
+- Require browser cookies, or OAuth credentials plus REDDIT_USERNAME and REDDIT_PASSWORD
 - Will fail gracefully with a clear error message if credentials are missing
 - Token management is handled automatically by the Reddit client
 

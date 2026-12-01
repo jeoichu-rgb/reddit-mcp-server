@@ -100,7 +100,7 @@ export class RedditClient {
   private readonly retry: RetryConfig
   private readonly rssClient: RssClient
   private readonly arctic: ArcticShiftClient
-  // No OAuth credentials: reads go to RSS (ranked listings) and the Arctic Shift archive.
+  // Only unauthenticated modes use RSS and the archive; browser cookies use live Reddit.
   readonly keyless: boolean
 
   private readonly voteLimit: VoteRateLimitConfig
@@ -144,14 +144,21 @@ export class RedditClient {
     this.cache = config.cache?.enabled === true ? new ResponseCache({ maxBytes: config.cache.maxBytes }) : undefined
 
     this.retry = config.retry ?? { maxRetries: 3, baseDelayMs: 1000, maxDelayMs: 60000 }
-    this.keyless =
-      this.authMode === "anonymous" ||
-      this.authMode === "browser" ||
-      (this.authMode === "auto" && !this.hasCredentials)
+    this.keyless = this.authMode === "anonymous" || (this.authMode === "auto" && !this.hasCredentials)
 
     this.voteLimit = config.voteLimit ?? { minIntervalMs: 12_000, hourlyMax: 30 }
     this.rssClient = new RssClient(this.userAgent)
     this.arctic = new ArcticShiftClient(this.userAgent, this.cache)
+  }
+
+  get browserMode(): boolean {
+    return this.authMode === "browser"
+  }
+
+  // Local configuration only: a loaded cookie still needs a live request to verify its validity.
+  get writeAccessConfigured(): boolean {
+    if (this.browserMode) return browserAuth.hasAuth()
+    return !this.keyless && Boolean(this.username && this.password)
   }
 
   private determineBaseUrl(): string {
@@ -222,9 +229,7 @@ export class RedditClient {
 
       // 401 once-off re-auth, then retry the request (which itself honors 429 backoff).
       const response =
-        first.status === 401 && this.authenticated
-          ? await this.fetchWithRetry(url, options, { ...headers, Authorization: await this.reauthorize() }, path, 0)
-          : first
+        first.status === 401 && this.authenticated ? await this.retryUnauthorized(url, options, headers, path) : first
 
       // Cache successful read responses and return a fresh, readable Response.
       // (A fetch Response body can only be consumed once, so we re-wrap the text.)
@@ -238,6 +243,22 @@ export class RedditClient {
     })
 
     return attempt.toEither((error) => error)
+  }
+
+  private async retryUnauthorized(
+    url: string,
+    options: RequestInit,
+    headers: Record<string, string>,
+    path: string,
+  ): Promise<Response> {
+    if (this.browserMode) {
+      browserAuth.invalidateCache()
+      this.authenticated = false
+      const authResult = await this.authenticate()
+      authResult.orThrow()
+      return this.fetchWithRetry(url, options, { ...headers, Cookie: browserAuth.getCookieHeader() ?? "" }, path, 0)
+    }
+    return this.fetchWithRetry(url, options, { ...headers, Authorization: await this.reauthorize() }, path, 0)
   }
 
   async authenticate(): Promise<Either<Error, void>> {
@@ -576,8 +597,15 @@ export class RedditClient {
     options: { readonly limit?: number; readonly after?: string } = {},
   ): Promise<Either<RedditError, UserContent>> {
     if (this.keyless) return this.requiresOAuthError("get_my_overview")
-    if (this.username === undefined) {
-      return Left(new NotAuthenticatedError("Fetching your overview requires REDDIT_USERNAME"))
+    const username = this.browserMode ? await this.resolveOwnUsername() : this.username
+    if (username === undefined) {
+      return Left(
+        new NotAuthenticatedError(
+          this.browserMode
+            ? "Fetching your overview requires a logged-in Reddit account"
+            : "Fetching your overview requires REDDIT_USERNAME",
+        ),
+      )
     }
     const { limit = 25, after } = options
     const params = new URLSearchParams({ limit: limit.toString() })
@@ -585,7 +613,7 @@ export class RedditClient {
       params.set("after", after)
     }
     return this.getUserContent(
-      `/user/${encodeURIComponent(this.username)}/overview.json?${params}`,
+      `/user/${encodeURIComponent(username)}/overview.json?${params}`,
       "Failed to get your overview",
     )
   }
@@ -594,8 +622,15 @@ export class RedditClient {
     options: { readonly limit?: number; readonly after?: string } = {},
   ): Promise<Either<RedditError, UserContent>> {
     if (this.keyless) return this.requiresOAuthError("get_my_saved")
-    if (this.username === undefined) {
-      return Left(new NotAuthenticatedError("Fetching saved content requires REDDIT_USERNAME"))
+    const username = this.browserMode ? await this.resolveOwnUsername() : this.username
+    if (username === undefined) {
+      return Left(
+        new NotAuthenticatedError(
+          this.browserMode
+            ? "Fetching saved content requires a logged-in Reddit account"
+            : "Fetching saved content requires REDDIT_USERNAME",
+        ),
+      )
     }
     const { limit = 25, after } = options
     const params = new URLSearchParams({ limit: limit.toString() })
@@ -603,25 +638,29 @@ export class RedditClient {
       params.set("after", after)
     }
     return this.getUserContent(
-      `/user/${encodeURIComponent(this.username)}/saved.json?${params}`,
+      `/user/${encodeURIComponent(username)}/saved.json?${params}`,
       "Failed to get saved content",
     )
   }
 
-  // The authenticated user's own account (requires user credentials — /api/v1/me needs identity).
+  // Cookie sessions use the browser endpoint; OAuth uses /api/v1/me.
   async getMe(): Promise<Either<RedditError, RedditUser>> {
     if (this.keyless) return this.requiresOAuthError("get_me")
-    if (this.username === undefined) {
+    if (!this.browserMode && this.username === undefined) {
       return Left(new NotAuthenticatedError("Fetching your account requires REDDIT_USERNAME"))
     }
     const context = "Failed to get authenticated user info"
     const attempt = await Try.async(async (): Promise<RedditUser> => {
-      const response = (await this.makeRequest("/api/v1/me")).orThrow()
+      const response = (await this.makeRequest(this.browserMode ? "/api/me.json" : "/api/v1/me")).orThrow()
       if (!response.ok) {
         throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
       }
 
-      const data = (await response.json()) as RedditApiMeResponse
+      const json = (await response.json()) as RedditApiMeResponse & { data?: RedditApiMeResponse }
+      const data = this.browserMode ? json.data : json
+      if (!data?.name) {
+        throw new NotAuthenticatedError("Reddit did not return a logged-in account; refresh auth-state.json")
+      }
       return {
         name: data.name,
         id: data.id,
@@ -1103,11 +1142,11 @@ export class RedditClient {
     return this.setSaved(thingId, false)
   }
 
-  // Who am I? Prefers the configured username; in browser (cookie) mode falls back to
+  // Who am I? Uses the configured OAuth username; in browser (cookie) mode resolves from
   // /api/me.json once and caches the answer. Returns undefined when identity is unknowable.
   // eslint-disable-next-line functype/prefer-option -- undefined intentionally means "unknowable, skip the check"
   private async resolveOwnUsername(): Promise<string | undefined> {
-    if (this.username !== undefined) return this.username
+    if (!this.browserMode && this.username !== undefined) return this.username
     if (this.cachedUsername !== undefined) return this.cachedUsername
     const attempt = await Try.async(async (): Promise<string | undefined> => {
       const response = (await this.makeRequest("/api/me.json")).orThrow()

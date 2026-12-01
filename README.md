@@ -140,20 +140,20 @@ Write tools need Reddit's API, so they need OAuth credentials plus `REDDIT_USERN
 
 ### Environment Variables
 
-| Variable                | Required | Default        | Description                                                           |
-| ----------------------- | -------- | -------------- | --------------------------------------------------------------------- |
-| `REDDIT_CLIENT_ID`      | No       | -              | Reddit app client ID (omit for keyless mode)                          |
-| `REDDIT_CLIENT_SECRET`  | No       | -              | Reddit app client secret                                              |
-| `REDDIT_USERNAME`       | No       | -              | Reddit username (for write operations)                                |
-| `REDDIT_PASSWORD`       | No       | -              | Reddit password (for write operations)                                |
-| `REDDIT_USER_AGENT`     | No       | Auto-generated | Custom User-Agent string                                              |
-| `REDDIT_AUTH_MODE`      | No       | `auto`         | Authentication mode: `auto`, `authenticated` (`anonymous` deprecated) |
-| `REDDIT_SAFE_MODE`      | No       | `standard`     | Write safeguards: `off`, `standard`, `strict`                         |
-| `REDDIT_BOT_DISCLOSURE` | No       | `off`          | Bot disclosure footer: `auto`, `off`                                  |
-| `REDDIT_BOT_FOOTER`     | No       | Built-in       | Custom bot footer text (when disclosure is `auto`)                    |
-| `REDDIT_CACHE`          | No       | `on`           | In-memory caching of read requests: `on`, `off`                       |
-| `REDDIT_CACHE_MAX_MB`   | No       | `50`           | Cache size cap in MB (LRU eviction beyond this)                       |
-| `REDDIT_MAX_RETRIES`    | No       | `3`            | Retries on HTTP 429 with Retry-After backoff (`0` to disable)         |
+| Variable                | Required | Default        | Description                                                                      |
+| ----------------------- | -------- | -------------- | -------------------------------------------------------------------------------- |
+| `REDDIT_CLIENT_ID`      | No       | -              | Reddit app client ID (omit for keyless mode)                                     |
+| `REDDIT_CLIENT_SECRET`  | No       | -              | Reddit app client secret                                                         |
+| `REDDIT_USERNAME`       | No       | -              | Reddit username (for write operations)                                           |
+| `REDDIT_PASSWORD`       | No       | -              | Reddit password (for write operations)                                           |
+| `REDDIT_USER_AGENT`     | No       | Auto-generated | Custom User-Agent string                                                         |
+| `REDDIT_AUTH_MODE`      | No       | `auto`         | Authentication mode: `auto`, `authenticated`, `browser` (`anonymous` deprecated) |
+| `REDDIT_SAFE_MODE`      | No       | `standard`     | Write safeguards: `off`, `standard`, `strict`                                    |
+| `REDDIT_BOT_DISCLOSURE` | No       | `off`          | Bot disclosure footer: `auto`, `off`                                             |
+| `REDDIT_BOT_FOOTER`     | No       | Built-in       | Custom bot footer text (when disclosure is `auto`)                               |
+| `REDDIT_CACHE`          | No       | `on`           | In-memory caching of read requests: `on`, `off`                                  |
+| `REDDIT_CACHE_MAX_MB`   | No       | `50`           | Cache size cap in MB (LRU eviction beyond this)                                  |
+| `REDDIT_MAX_RETRIES`    | No       | `3`            | Retries on HTTP 429 with Retry-After backoff (`0` to disable)                    |
 
 Credentials are optional. See [Keyless Mode](#keyless-mode) for what works without them.
 
@@ -240,6 +240,21 @@ export REDDIT_BOT_FOOTER=$'\n\n---\n^(🤖 Custom bot footer text)'
 ```
 
 ## Authentication
+
+### Browser cookie login (this fork)
+
+Set `REDDIT_AUTH_MODE=browser` and mount an existing Cookie Editor JSON export
+or Playwright storage state at `<working-directory>/auth-state.json` (Docker:
+`/app/auth-state.json`). Browser mode uses live Reddit with the cookie session;
+it does not require OAuth keys or Reddit username/password environment variables.
+Global search, account reads and writes use this session instead of the keyless
+archive. Account reads resolve identity from the cookie, not a stale username variable.
+
+`test_reddit_mcp_server` reports browser cookies as loaded or missing and whether
+write authentication is configured. This is a local configuration check, not proof
+that the cookie is unexpired or that Reddit permits an action. Use `get_me` as a
+read-only live session check. Expired/blocked sessions return an authentication or
+HTTP error rather than silently switching to the archive.
 
 ### ⚠️ Reddit API Changes (2026)
 

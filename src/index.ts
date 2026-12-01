@@ -19,7 +19,7 @@ import type {
   UserContent,
   VoteRateLimitConfig,
 } from "./types"
-import { hasUserCredentials, readEnv } from "./utils/env"
+import { readEnv } from "./utils/env"
 import {
   formatCommentInfo,
   formatPostInfo,
@@ -242,7 +242,6 @@ async function setupRedditClient() {
   }
 
   // For auto/anonymous, credentials are optional
-  const hasCredentials = Boolean(clientId && clientSecret)
 
   // Build user-agent (auto-format with username if available)
   const userAgent = buildUserAgent(customUserAgent, username)
@@ -306,7 +305,9 @@ async function setupRedditClient() {
     )
   }
 
-  if (authMode === "anonymous" || !hasCredentials) {
+  if (client.browserMode) {
+    console.error("[Setup] Browser cookie mode — live Reddit requests use auth-state.json; no OAuth keys required.")
+  } else if (client.keyless) {
     console.error("[Setup] Keyless mode — no OAuth credentials detected.")
     console.error("[Setup] Reads come from RSS feeds (ranked listings, until Reddit retires them 2026-11-13)")
     console.error("[Setup] and the Arctic Shift archive (a free third-party Reddit archive; scores lag).")
@@ -327,12 +328,12 @@ async function setupRedditClient() {
     console.error("[Setup] Using OAuth Reddit API (60-100 req/min)")
   }
 
-  if (username !== undefined && password !== undefined) {
-    console.error(`[Setup] ✓ User authenticated as: ${username}`)
+  if (client.writeAccessConfigured) {
+    console.error("[Setup] Write authentication configured (session validity is checked by Reddit on requests)")
     console.error("[Setup] Write operations enabled (posting, replying, editing, deleting)")
   } else {
-    console.error("[Setup] Read-only mode (no user credentials)")
-    console.error("[Setup] For write operations, set REDDIT_USERNAME and REDDIT_PASSWORD")
+    console.error("[Setup] Write authentication not configured")
+    console.error("[Setup] Configure browser cookies, or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD")
   }
 
   // Log safe mode status
@@ -416,7 +417,7 @@ Available capabilities:
 - Delete your own posts and comments (with authentication)
 - Analyze engagement metrics and community insights
 
-For write operations (posting, replying, editing, deleting), ensure REDDIT_USERNAME and REDDIT_PASSWORD are configured.
+For write operations (posting, replying, editing, deleting), configure browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD.
 
 Seen-post tracking: opening a post (get_reddit_post) auto-upvotes it. Subsequent browse_subreddit / get_top_posts calls mark upvoted posts with [SEEN]. When you encounter [SEEN] posts in a listing, skip them — they are posts you already read in a previous session. Use skip_seen=true to filter them out server-side, or simply do not open them again. If an entire subreddit returns only [SEEN] posts, move on to the next subreddit or page instead of re-reading old content.
 
@@ -446,7 +447,7 @@ For details: https://support.reddithelp.com/hc/en-us/articles/42728983564564-Res
 server.addTool({
   name: "test_reddit_mcp_server",
   description:
-    'Health check for the Reddit MCP server. Read-only and side-effect-free — inspects local configuration only and makes no Reddit API calls. Returns the server version, whether the Reddit client is initialized, whether OAuth credentials are present, and whether write access (REDDIT_USERNAME/REDDIT_PASSWORD) is configured. Use this first to diagnose setup/auth problems. Do NOT use it to check Reddit\'s own status or connectivity — it never contacts Reddit. A "✗ Write Access" result means the write tools (create_post, reply_to_post, edit_*, delete_*) will fail.',
+    'Health check for the Reddit MCP server. Read-only and side-effect-free — inspects local configuration only and makes no Reddit API calls. Returns the server version, whether the Reddit client is initialized, whether browser cookies or OAuth are configured, and whether write authentication is configured. Cookie presence is not a live session-validity or subreddit-permission check. Use this first to diagnose setup/auth problems. Do NOT use it to check Reddit\'s own status or connectivity — it never contacts Reddit. A "✗ Write Access" result means the write tools (create_post, reply_to_post, edit_*, delete_*) will fail.',
   annotations: {
     title: "Test Reddit MCP Server",
     readOnlyHint: true,
@@ -459,7 +460,10 @@ server.addTool({
       () => "✗",
       () => "✓",
     )
-    const hasWriteAccess = hasUserCredentials() ? "✓" : "✗"
+    const hasWriteAccess = client.fold(
+      () => "✗",
+      (c) => (c.writeAccessConfigured ? "✓" : "✗"),
+    )
 
     return Promise.resolve(`Reddit MCP Server Status:
 - Server: ✓ Running
@@ -469,9 +473,14 @@ server.addTool({
     )}
 - Read Source: ${client.fold(
       () => "Unknown",
-      (c) => (c.keyless ? "Keyless (RSS feeds + Arctic Shift archive; scores lag)" : "Reddit API (OAuth)"),
+      (c) =>
+        c.browserMode
+          ? `Reddit browser cookies (${browserAuth.hasAuth() ? "loaded" : "missing"}; session not verified)`
+          : c.keyless
+            ? "Keyless (RSS feeds + Arctic Shift archive; scores lag)"
+            : "Reddit API (OAuth)",
     )}
-- Write Access: ${hasWriteAccess} ${hasWriteAccess === "✓" ? "Available" : "Read-only mode"}
+- Write Access: ${hasWriteAccess} ${hasWriteAccess === "✓" ? "Configured (not a live permission check)" : "Read-only mode"}
 - Version: ${VERSION}
 
 Ready to handle Reddit API requests!`)
@@ -529,7 +538,7 @@ server.addTool({
 server.addTool({
   name: "get_me",
   description:
-    "Get the authenticated user's own profile (karma, account age, status flags). Read-only, but requires user credentials (REDDIT_USERNAME/REDDIT_PASSWORD) and fails without user credentials. Use this instead of get_user_info when you need the current account rather than an arbitrary user. Do NOT use it to look up other users — it always returns the logged-in account.",
+    "Get the authenticated user's own profile (karma, account age, status flags). Read-only, but requires browser cookies or OAuth user credentials. Use this instead of get_user_info when you need the current account rather than an arbitrary user. Do NOT use it to look up other users — it always returns the logged-in account.",
   annotations: {
     title: "Get My Account",
     readOnlyHint: true,
@@ -564,7 +573,7 @@ server.addTool({
 server.addTool({
   name: "get_my_overview",
   description:
-    "Get the authenticated user's own recent activity — posts and comments interleaved, newest first. Read-only but requires user credentials (REDDIT_USERNAME/REDDIT_PASSWORD). Returns up to `limit` items plus an `after` cursor for the next page. Use get_my_saved for saved items, or get_user_posts / get_user_comments for another user. Do NOT use this to fetch a specific post's thread — use get_post_comments.",
+    "Get the authenticated user's own recent activity — posts and comments interleaved, newest first. Read-only but requires browser cookies or OAuth user credentials. Returns up to `limit` items plus an `after` cursor for the next page. Use get_my_saved for saved items, or get_user_posts / get_user_comments for another user. Do NOT use this to fetch a specific post's thread — use get_post_comments.",
   annotations: {
     title: "Get My Overview",
     readOnlyHint: true,
@@ -591,7 +600,7 @@ server.addTool({
 server.addTool({
   name: "get_my_saved",
   description:
-    "Get the authenticated user's saved posts and comments (private to the account). Read-only but requires user credentials (REDDIT_USERNAME/REDDIT_PASSWORD). Returns up to `limit` items plus an `after` pagination cursor. Use get_my_overview for your authored activity. Do NOT use this for another user — saved items are private and have no cross-user equivalent.",
+    "Get the authenticated user's saved posts and comments (private to the account). Read-only but requires browser cookies or OAuth user credentials. Returns up to `limit` items plus an `after` pagination cursor. Use get_my_overview for your authored activity. Do NOT use this for another user — saved items are private and have no cross-user equivalent.",
   annotations: {
     title: "Get My Saved",
     readOnlyHint: true,
@@ -861,10 +870,7 @@ server.addTool({
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to get top posts: ${err.message}`),
       (page) => {
-        let posts = page.items
-        if (args.skip_seen) {
-          posts = posts.filter((p) => p.liked !== true)
-        }
+        const posts = args.skip_seen ? page.items.filter((p) => p.liked !== true) : page.items
         if (posts.length === 0) {
           const location = Option(args.subreddit).fold(
             () => "home feed",
@@ -946,10 +952,7 @@ server.addTool({
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to browse subreddit: ${err.message}`),
       (page) => {
-        let posts = page.items
-        if (args.skip_seen) {
-          posts = posts.filter((p) => p.liked !== true)
-        }
+        const posts = args.skip_seen ? page.items.filter((p) => p.liked !== true) : page.items
         const location = Option(args.subreddit).fold(
           () => "home feed",
           (sr) => `r/${sr}`,
@@ -1078,7 +1081,7 @@ ${ruleList}${archiveDisclaimer(client)}`
 server.addTool({
   name: "get_post_flairs",
   description:
-    "List a subreddit's selectable link flairs (flair text + flair_id) for use with create_post. Read-only, but requires user credentials; many subreddits expose flairs only to members, so this can 403 or return empty without credentials. Pass a returned flair_id (and flair_text for text-editable flairs) to create_post. For the subreddit's posting rules use get_subreddit_rules instead.",
+    "List a subreddit's selectable link flairs (flair text + flair_id) for use with create_post. Read-only, but requires browser cookies or OAuth user credentials; many subreddits expose flairs only to members, so this can 403 or return empty without credentials. Pass a returned flair_id (and flair_text for text-editable flairs) to create_post. For the subreddit's posting rules use get_subreddit_rules instead.",
   annotations: {
     title: "Get Post Flairs",
     readOnlyHint: true,
@@ -1118,7 +1121,7 @@ Pass the desired \`flair_id\` to \`create_post\`.`
 server.addTool({
   name: "get_trending_subreddits",
   description:
-    "Get the subreddits Reddit is currently featuring as trending/popular. Read-only, no parameters; requires OAuth credentials. Returns a list of subreddit names that changes through the day (cached briefly server-side). To find subreddits by keyword instead of by trend, use search_reddit with type='sr'.",
+    "Get the subreddits Reddit is currently featuring as trending/popular. Read-only, no parameters; requires browser cookies or OAuth credentials. Returns a list of subreddit names that changes through the day (cached briefly server-side). To find subreddits by keyword instead of by trend, use search_reddit with type='sr'.",
   annotations: {
     title: "Get Trending Subreddits",
     readOnlyHint: true,
@@ -1230,7 +1233,7 @@ ${searchResults}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
 server.addTool({
   name: "create_post",
   description:
-    "Create a new text or link post in a subreddit. Mutating and NOT idempotent — each call publishes a separate post. Requires REDDIT_USERNAME and REDDIT_PASSWORD; fails without them. Returns the new post's id and URL. Check get_subreddit_rules and get_post_flairs first, since many subreddits require a flair or reject certain content. WARNING: rapid posting or duplicate content may trigger Reddit's spam detection and account bans — enable REDDIT_SAFE_MODE=standard for rate limiting and duplicate detection.",
+    "Create a new text or link post in a subreddit. Mutating and NOT idempotent — each call publishes a separate post. Requires browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD; fails without them. Returns the new post's id and URL. Check get_subreddit_rules and get_post_flairs first, since many subreddits require a flair or reject certain content. WARNING: rapid posting or duplicate content may trigger Reddit's spam detection and account bans — enable REDDIT_SAFE_MODE=standard for rate limiting and duplicate detection.",
   annotations: {
     title: "Create Post",
     readOnlyHint: false,
@@ -1266,12 +1269,6 @@ server.addTool({
   execute: async (args) => {
     const client = unwrapClient()
 
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
-
     const result = await client.createPost(
       args.subreddit,
       args.title,
@@ -1302,7 +1299,7 @@ Your post has been successfully submitted to r/${formattedPost.subreddit}.`
 server.addTool({
   name: "reply_to_post",
   description:
-    "Post a reply to an existing post or comment. Mutating and NOT idempotent — each call adds a new comment. Requires REDDIT_USERNAME and REDDIT_PASSWORD. The parent is identified by its thing id — t3_ for a post, t1_ for a comment — so this creates both top-level and nested replies. Returns the new comment's id. Use edit_comment to change a reply you already posted. WARNING: rapid or duplicate replies may trigger Reddit's spam detection; enable REDDIT_SAFE_MODE=standard for rate limiting and duplicate detection.",
+    "Post a reply to an existing post or comment. Mutating and NOT idempotent — each call adds a new comment. Requires browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD. The parent is identified by its thing id — t3_ for a post, t1_ for a comment — so this creates both top-level and nested replies. Returns the new comment's id. Use edit_comment to change a reply you already posted. WARNING: rapid or duplicate replies may trigger Reddit's spam detection; enable REDDIT_SAFE_MODE=standard for rate limiting and duplicate detection.",
   annotations: {
     title: "Reply to Post or Comment",
     readOnlyHint: false,
@@ -1321,12 +1318,6 @@ server.addTool({
   execute: async (args) => {
     const client = unwrapClient()
 
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
-
     const result = await client.replyToPost(args.post_id, args.content)
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to reply: ${err.message}`),
@@ -1334,7 +1325,7 @@ server.addTool({
 
 ## Comment Details
 - Posted to: ${args.post_id}
-- Author: u/${readEnv("REDDIT_USERNAME").orElse("")}
+- Author: ${comment.author}
 - Comment ID: ${comment.id}
 
 Your reply has been successfully posted.`,
@@ -1362,12 +1353,6 @@ server.addTool({
   }),
   execute: async (args) => {
     const client = unwrapClient()
-
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
 
     const result = await client.deletePost(args.thing_id)
     return result.fold<string | ContentResult>(
@@ -1401,12 +1386,6 @@ server.addTool({
   }),
   execute: async (args) => {
     const client = unwrapClient()
-
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
 
     const result = await client.deleteComment(args.thing_id)
     return result.fold<string | ContentResult>(
@@ -1443,12 +1422,6 @@ server.addTool({
   }),
   execute: async (args) => {
     const client = unwrapClient()
-
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
 
     const result = await client.editPost(args.thing_id, args.new_text)
     return result.fold<string | ContentResult>(
@@ -1490,12 +1463,6 @@ server.addTool({
   execute: async (args) => {
     const client = unwrapClient()
 
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
-
     const result = await client.editComment(args.thing_id, args.new_text)
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to edit comment: ${err.message}`),
@@ -1511,7 +1478,7 @@ The comment ${args.thing_id} has been updated with your new content.
 server.addTool({
   name: "save_content",
   description:
-    "Save a post or comment to your account (a private bookmark, listed by get_my_saved). Mutating but idempotent — saving an already-saved item is a no-op. Requires REDDIT_USERNAME and REDDIT_PASSWORD; works on any post/comment you can see, not just your own. Accepts a full thing id (t3_ for a post, t1_ for a comment) — a bare id is treated as a post. Use unsave_content to undo.",
+    "Save a post or comment to your account (a private bookmark, listed by get_my_saved). Mutating but idempotent — saving an already-saved item is a no-op. Requires browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD; works on any post/comment you can see, not just your own. Accepts a full thing id (t3_ for a post, t1_ for a comment) — a bare id is treated as a post. Use unsave_content to undo.",
   annotations: {
     title: "Save Post or Comment",
     readOnlyHint: false,
@@ -1533,12 +1500,6 @@ server.addTool({
   execute: async (args) => {
     const client = unwrapClient()
 
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
-
     const result = await client.saveContent(args.thing_id, args.category)
     return result.fold<string | ContentResult>(
       (err) => toolError(`Failed to save content: ${err.message}`),
@@ -1552,7 +1513,7 @@ ${args.thing_id} has been saved to your account. Use get_my_saved to view your s
 server.addTool({
   name: "unsave_content",
   description:
-    "Remove a post or comment from your saved items (undoes save_content). Mutating but idempotent — unsaving an item that isn't saved is a no-op. Requires REDDIT_USERNAME and REDDIT_PASSWORD. Accepts a full thing id (t3_ for a post, t1_ for a comment) — a bare id is treated as a post.",
+    "Remove a post or comment from your saved items (undoes save_content). Mutating but idempotent — unsaving an item that isn't saved is a no-op. Requires browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD. Accepts a full thing id (t3_ for a post, t1_ for a comment) — a bare id is treated as a post.",
   annotations: {
     title: "Unsave Post or Comment",
     readOnlyHint: false,
@@ -1569,12 +1530,6 @@ server.addTool({
   }),
   execute: async (args) => {
     const client = unwrapClient()
-
-    if (!hasUserCredentials()) {
-      return toolError(
-        "User authentication required. Please set REDDIT_USERNAME and REDDIT_PASSWORD environment variables.",
-      )
-    }
 
     const result = await client.unsaveContent(args.thing_id)
     return result.fold<string | ContentResult>(
