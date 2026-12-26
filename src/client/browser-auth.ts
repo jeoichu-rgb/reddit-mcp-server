@@ -5,6 +5,8 @@ const AUTH_STATE_PATH = path.join(process.cwd(), "auth-state.json")
 
 export class BrowserAuth {
   private cookieHeader: string | null = null
+  private cookieMtimeMs: number = 0
+  private cookieVersion: number = 0
   private modhash: string | null = null
 
   async login(username: string, password: string): Promise<void> {
@@ -30,11 +32,18 @@ export class BrowserAuth {
   }
 
   getCookieHeader(): string | null {
-    if (this.cookieHeader !== null) return this.cookieHeader
-
-    if (!fs.existsSync(AUTH_STATE_PATH)) return null
+    if (!fs.existsSync(AUTH_STATE_PATH)) {
+      this.cookieHeader = null
+      this.cookieMtimeMs = 0
+      return null
+    }
 
     try {
+      const { mtimeMs } = fs.statSync(AUTH_STATE_PATH)
+      if (this.cookieHeader !== null && mtimeMs === this.cookieMtimeMs) {
+        return this.cookieHeader
+      }
+
       const raw = JSON.parse(fs.readFileSync(AUTH_STATE_PATH, "utf-8"))
 
       // Support both Cookie Editor export format (plain array) and Playwright storageState format ({cookies: [...]})
@@ -43,13 +52,27 @@ export class BrowserAuth {
         : (raw.cookies ?? [])
 
       const redditCookies = cookies.filter((c) => c.domain.includes("reddit.com"))
-      if (redditCookies.length === 0) return null
+      if (redditCookies.length === 0) {
+        this.cookieHeader = null
+        this.cookieMtimeMs = mtimeMs
+        return null
+      }
 
-      this.cookieHeader = redditCookies.map((c) => `${c.name}=${c.value}`).join("; ")
+      const nextHeader = redditCookies.map((c) => `${c.name}=${c.value}`).join("; ")
+      if (nextHeader !== this.cookieHeader) {
+        this.cookieVersion += 1
+        this.modhash = null
+      }
+      this.cookieHeader = nextHeader
+      this.cookieMtimeMs = mtimeMs
       return this.cookieHeader
     } catch {
       return null
     }
+  }
+
+  getCookieVersion(): number {
+    return this.cookieVersion
   }
 
   async getModhash(): Promise<string | null> {
@@ -87,6 +110,7 @@ export class BrowserAuth {
 
   invalidateCache(): void {
     this.cookieHeader = null
+    this.cookieMtimeMs = 0
     this.modhash = null
   }
 }

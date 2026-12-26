@@ -1,4 +1,4 @@
-export type RedditAuthMode = "auto" | "authenticated" | "anonymous" | "browser"
+export type RedditAuthMode = "auto" | "authenticated" | "anonymous" | "browser" | "session"
 
 export type RedditSafeMode = "off" | "standard" | "strict"
 
@@ -51,6 +51,11 @@ export type RedditClientConfig = {
   readonly username?: string
   readonly password?: string
   readonly authMode?: RedditAuthMode
+  /**
+   * Cookie header for a signed-in reddit.com browser session (e.g. `reddit_session=...`).
+   * Used by session mode (and optionally overrides auth-state.json in browser mode).
+   */
+  readonly sessionCookie?: string
   readonly safeMode?: SafeModeConfig
   readonly botDisclosure?: BotDisclosureConfig
   readonly cache?: CacheConfig

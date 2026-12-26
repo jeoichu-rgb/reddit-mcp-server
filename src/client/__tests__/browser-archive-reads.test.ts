@@ -4,7 +4,13 @@ import { resolve } from "node:path"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { browserAuth } from "../browser-auth"
-import { RedditClient } from "../reddit-client"
+import { DEFAULT_SESSION_USER_AGENT, RedditClient } from "../reddit-client"
+
+function makeJwt(claims: { readonly exp?: number; readonly sub?: string }): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url")
+  const payload = Buffer.from(JSON.stringify(claims)).toString("base64url")
+  return `${header}.${payload}.sig`
+}
 
 const fixtures: Record<string, string> = {
   "/api/posts/search": "posts-search",
@@ -31,11 +37,12 @@ const publicReads = {
   userComments: (c: RedditClient) => c.getUserComments("sample"),
 }
 
-describe("browser direct public archive reads", () => {
+describe("browser / session mode with Arctic Shift archive fallback", () => {
   const fetchMock = vi.fn()
   let client: RedditClient
   let liveStatus = 403
   let archiveStatus = 200
+  const validToken = makeJwt({ sub: "user", exp: Math.floor(Date.now() / 1000) + 3600 })
   const profile = { name: "cookie_user", id: "u1", comment_karma: 1, link_karma: 2, created_utc: 1 }
 
   beforeEach(() => {
@@ -45,25 +52,31 @@ describe("browser direct public archive reads", () => {
     vi.stubGlobal("fetch", fetchMock)
     vi.spyOn(browserAuth, "hasAuth").mockReturnValue(true)
     vi.spyOn(browserAuth, "getCookieHeader").mockReturnValue("reddit_session=fixture")
-    vi.spyOn(browserAuth, "getModhash").mockResolvedValue("test-modhash")
+    vi.spyOn(browserAuth, "getCookieVersion").mockReturnValue(1)
     vi.spyOn(browserAuth, "invalidateCache").mockImplementation(() => {})
     fetchMock.mockImplementation(async (input: string) => {
       const url = new URL(input)
+      if (url.hostname === "accounts.reddit.com" && url.pathname === "/api/access_token") {
+        return new Response(JSON.stringify({ access_token: validToken }))
+      }
       if (url.hostname === "arctic-shift.photon-reddit.com") {
         return new Response(archiveStatus === 200 ? fixture(fixtures[url.pathname]) : "archive down", {
           status: archiveStatus,
         })
       }
-      if (url.pathname === "/api/me.json") return new Response(JSON.stringify({ data: profile }))
-      if (url.pathname === "/api/v1/access_token")
+      if (url.hostname === "oauth.reddit.com" && url.pathname === "/api/v1/me") {
+        return new Response(JSON.stringify(profile))
+      }
+      if (url.pathname === "/api/v1/access_token") {
         return new Response(JSON.stringify({ access_token: "test-oauth", expires_in: 3600 }))
+      }
       return new Response("Reddit blocked", { status: liveStatus })
     })
     client = new RedditClient({
       authMode: "browser",
       clientId: "",
       clientSecret: "",
-      userAgent: "ArchiveTest/1.0",
+      userAgent: DEFAULT_SESSION_USER_AGENT,
       retry: { maxRetries: 0, baseDelayMs: 0, maxDelayMs: 0 },
     })
   })
@@ -74,7 +87,7 @@ describe("browser direct public archive reads", () => {
   })
 
   it.each(Object.keys(publicReads) as Array<keyof typeof publicReads>)(
-    "%s uses only the archive and records per-result provenance",
+    "%s falls back to Arctic Shift archive on HTTP 403 and records per-result provenance",
     async (name) => {
       const result = await publicReads[name](client)
       expect(result.isRight()).toBe(true)
@@ -83,7 +96,6 @@ describe("browser direct public archive reads", () => {
       expect(client.writeAccessConfigured).toBe(true)
       const archiveCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes("arctic-shift"))
       expect(archiveCalls.length).toBeGreaterThan(0)
-      expect(fetchMock.mock.calls.every(([url]) => String(url).includes("arctic-shift"))).toBe(true)
       for (const [, options] of archiveCalls) {
         expect(options.headers.Cookie).toBeUndefined()
         expect(options.headers.Authorization).toBeUndefined()
@@ -91,15 +103,61 @@ describe("browser direct public archive reads", () => {
     },
   )
 
-  it("marks lost top ranking and time filtering instead of presenting newest posts as top", async () => {
+  it("marks lost top ranking and time filtering when top falls back to archive", async () => {
     const page = (await client.getTopPosts("programming", "week", 3)).orThrow()
     expect(page.source).toBe("arctic")
     expect(page.notice).toContain('not "top" ranking')
     expect(page.notice).toContain("time filter is not applied")
   })
 
+  it("returns cached live post from recent listing when /comments/{id} returns 403", async () => {
+    const livePost = {
+      id: "abc123",
+      title: "Live Post Title",
+      author: "author1",
+      subreddit: "programming",
+      selftext: "Full body from live listing",
+      url: "https://reddit.com/r/programming/comments/abc123/live_post_title/",
+      score: 420,
+      upvote_ratio: 0.95,
+      num_comments: 33,
+      created_utc: 1790000000,
+      over_18: false,
+      spoiler: false,
+      edited: false,
+      is_self: true,
+      link_flair_text: null,
+      permalink: "/r/programming/comments/abc123/live_post_title/",
+      likes: null,
+    }
+    archiveStatus = 503
+    fetchMock.mockImplementation(async (input: string) => {
+      const url = new URL(input)
+      if (url.hostname === "accounts.reddit.com") {
+        return new Response(JSON.stringify({ access_token: validToken }))
+      }
+      if (url.hostname === "oauth.reddit.com" && url.pathname === "/r/programming/hot.json") {
+        return new Response(JSON.stringify({ data: { children: [{ kind: "t3", data: livePost }], after: null } }))
+      }
+      if (url.hostname === "arctic-shift.photon-reddit.com") {
+        return new Response("Technical difficulties", { status: 500 })
+      }
+      return new Response("Reddit blocked", { status: 403 })
+    })
+
+    const listing = (await client.browseSubreddit("programming", "hot")).orThrow()
+    expect(listing.items[0].id).toBe("abc123")
+    expect(client.isArchiveResult(listing)).toBe(false)
+
+    // Opening the post hits 403 on /comments/abc123 but succeeds via recent live post cache even when archive is down.
+    const post = (await client.getPost("abc123", "programming")).orThrow()
+    expect(post.title).toBe("Live Post Title")
+    expect(post.selftext).toBe("Full body from live listing")
+    expect(client.isArchiveResult(post)).toBe(false)
+  })
+
   it.each(["browse", "search", "userPosts", "userComments"])(
-    "%s continues numeric archive cursors directly on Arctic Shift",
+    "%s continues numeric archive cursors directly on Arctic Shift without calling Reddit",
     async (method) => {
       const cursor = "1793100000"
       const result = await (method === "browse"
@@ -116,43 +174,18 @@ describe("browser direct public archive reads", () => {
     },
   )
 
-  it("never silently reuses a Reddit cursor on the archive", async () => {
+  it("never silently reuses a Reddit cursor on the archive when live returns 403", async () => {
     const result = await client.browseSubreddit("programming", "new", "week", 3, "t3_live_cursor")
     expect(result.isLeft()).toBe(true)
     if (result.isLeft()) expect(result.value.message).toContain("Retry without after")
-    expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it("rejects unsupported global archive search without calling Reddit", async () => {
-    const result = await client.searchReddit("code")
-    expect(result.isLeft()).toBe(true)
-    if (result.isLeft()) {
-      expect(result.value.message).toContain("cannot search all of Reddit")
-    }
-    expect(fetchMock).not.toHaveBeenCalled()
-  })
-
-  it("reports an archive failure without trying Reddit", async () => {
-    archiveStatus = 503
-    const result = await client.getPost("1xh15vv")
-    expect(result.isLeft()).toBe(true)
-    if (result.isLeft()) {
-      expect(result.value.message).toContain("HTTP 503")
-    }
-  })
-
-  it("reads public posts from the archive even without browser cookies", async () => {
+  it("reads public posts from the archive directly when browser cookies are missing", async () => {
     vi.mocked(browserAuth.hasAuth).mockReturnValue(false)
     const post = (await client.getPost("1xh15vv")).orThrow()
     expect(client.isArchiveResult(post)).toBe(true)
     expect(client.writeAccessConfigured).toBe(false)
     expect(fetchMock.mock.calls.every(([url]) => String(url).includes("arctic-shift"))).toBe(true)
-  })
-
-  it("rejects live-only discovery tools without making Reddit requests", async () => {
-    expect((await client.getPostFlairs("programming")).isLeft()).toBe(true)
-    expect((await client.getTrendingSubreddits()).isLeft()).toBe(true)
-    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it("keeps live account and archived post provenance independent under concurrency", async () => {
@@ -165,7 +198,12 @@ describe("browser direct public archive reads", () => {
   it.each(["getMe", "getMyOverview", "getMySaved", "saveContent"] as const)(
     "%s never substitutes public archive data for a private read or write",
     async (method) => {
-      fetchMock.mockImplementation(async () => new Response("blocked", { status: 403 }))
+      fetchMock.mockImplementation(async (input: string) => {
+        if (String(input).includes("accounts.reddit.com")) {
+          return new Response(JSON.stringify({ access_token: validToken }))
+        }
+        return new Response("blocked", { status: 403 })
+      })
       const result = await (method === "saveContent" ? client.saveContent("post1") : client[method]())
       expect(result.isLeft()).toBe(true)
       expect(fetchMock.mock.calls.every(([url]) => !String(url).includes("arctic-shift"))).toBe(true)

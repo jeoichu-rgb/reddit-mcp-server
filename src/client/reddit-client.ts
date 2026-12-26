@@ -79,10 +79,47 @@ function listingCursor(data: { readonly [key: string]: unknown }): Pick<Page<unk
   return { ...after, ...before }
 }
 
+// Web-session mode: a signed-in browser cookie is exchanged for OAuth bearers at accounts.reddit.com.
+// These are Reddit's own public client IDs for its web client and Android app; the request
+// authenticates with the session cookie, not a client secret. Search requires the Android app's
+// bearer paired with an Android User-Agent to pass Reddit's datacenter WAF checks.
+const SESSION_TOKEN_URL = "https://accounts.reddit.com/api/access_token"
+const SESSION_WEB_CLIENT_ID = "0R-WAMhuoo-MyQ"
+const SESSION_ANDROID_CLIENT_ID = "ohXpoqrZYub1kg"
+export const DEFAULT_SESSION_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+const SESSION_ANDROID_USER_AGENT = "Reddit/Version 2026.10.0/Build 123456/Android 14"
+// Refresh a minute before the bearer's own expiry so a request cannot race it.
+const SESSION_TOKEN_MARGIN_MS = 60_000
+const SESSION_TOKEN_FALLBACK_TTL_MS = 24 * 60 * 60 * 1000
+const RECENT_POSTS_CACHE_MAX = 500
+
+type SessionTokenKind = "web" | "android"
+
+function jwtClaims(token: string): Option<{ readonly exp?: number; readonly sub?: string }> {
+  const payload = token.split(".").at(1)
+  if (payload === undefined) return Option.none()
+  return Try(() => {
+    const normalized = payload.replace(/-/g, "+").replace(/_/g, "/")
+    const padded = normalized.padEnd(normalized.length + ((4 - (normalized.length % 4)) % 4), "=")
+    return JSON.parse(Buffer.from(padded, "base64").toString("utf8")) as unknown
+  })
+    .toOption()
+    .flatMap((parsed) =>
+      typeof parsed === "object" && parsed !== null
+        ? Option(parsed as { readonly exp?: number; readonly sub?: string })
+        : Option.none(),
+    )
+}
+
 // The archive returns newest-first only; say so when the caller asked for another order.
 function withIgnoredSortNotice<T>(page: Page<T>, sort?: string): Page<T> {
   if (sort === undefined || sort === "new") return page
   return { ...page, notice: `Archive results are newest-first; sort="${sort}" was ignored.` }
+}
+
+function isLiveForbidden(error: RedditError): boolean {
+  return error._tag === "HttpError" && error.status === 403
 }
 
 export class RedditClient {
@@ -94,17 +131,24 @@ export class RedditClient {
   private readonly baseUrl: string
   private readonly authMode: RedditAuthMode
   private readonly hasCredentials: boolean
+  private readonly sessionCookie?: string
+  // Web-session auth (browser cookies or REDDIT_SESSION_COOKIE -> OAuth bearers on oauth.reddit.com).
+  readonly isSession: boolean
   private readonly safeMode: SafeModeConfig
   private readonly botDisclosure: BotDisclosureConfig
   private readonly cache?: ResponseCache
   private readonly retry: RetryConfig
   private readonly rssClient: RssClient
   private readonly arctic: ArcticShiftClient
-  // Unauthenticated modes use RSS/archive; browser mode uses archive public reads plus cookie account access.
+  // Unauthenticated modes use RSS/archive; session/browser modes use live OAuth bearers with archive fallback.
   readonly keyless: boolean
 
   // Per-result provenance: concurrent account/live/archive reads must not share a mode flag.
   private readonly archivedResults = new WeakSet<object>()
+
+  // Recent live posts seen in listings/search so get_reddit_post can still open them when
+  // /comments/{id} is blocked (HTTP 403) on datacenter IPs and Arctic Shift is unavailable.
+  private readonly recentPosts = new Map<string, RedditPost>()
 
   private readonly voteLimit: VoteRateLimitConfig
 
@@ -113,6 +157,16 @@ export class RedditClient {
   private accessToken?: string
 
   private tokenExpiry: number = 0
+
+  private sessionToken?: string
+
+  private sessionTokenExpiry: number = 0
+
+  private androidToken?: string
+
+  private androidTokenExpiry: number = 0
+
+  private seenCookieVersion: number = -1
 
   private authenticated: boolean = false
 
@@ -132,6 +186,8 @@ export class RedditClient {
     this.password = config.password
     this.authMode = config.authMode ?? "auto"
     this.hasCredentials = Boolean(this.clientId && this.clientSecret)
+    this.sessionCookie = config.sessionCookie
+    this.isSession = this.authMode === "session" || this.authMode === "browser"
     this.baseUrl = this.determineBaseUrl()
 
     this.safeMode = config.safeMode ?? {
@@ -158,10 +214,69 @@ export class RedditClient {
     return this.authMode === "browser"
   }
 
+  private getSessionCookie(): Option<string> {
+    if (this.sessionCookie !== undefined && this.sessionCookie.trim() !== "") {
+      return Option(this.sessionCookie)
+    }
+    if (this.browserMode) {
+      const header = browserAuth.getCookieHeader()
+      const version = browserAuth.getCookieVersion()
+      if (this.seenCookieVersion !== -1 && version !== this.seenCookieVersion) {
+        this.clearSessionTokens()
+      }
+      this.seenCookieVersion = version
+      return header !== null && header.trim() !== "" ? Option(header) : Option.none()
+    }
+    return Option.none()
+  }
+
+  hasSessionCookie(): boolean {
+    if (this.sessionCookie !== undefined && this.sessionCookie.trim() !== "") return true
+    if (this.browserMode) return browserAuth.hasAuth()
+    return false
+  }
+
+  private clearSessionTokens(): void {
+    this.sessionToken = undefined
+    this.sessionTokenExpiry = 0
+    this.androidToken = undefined
+    this.androidTokenExpiry = 0
+    this.cachedUsername = undefined
+    this.authenticated = false
+  }
+
   // Local configuration only: a loaded cookie still needs a live request to verify its validity.
   get writeAccessConfigured(): boolean {
-    if (this.browserMode) return browserAuth.hasAuth()
+    if (this.isSession) return this.hasSessionCookie()
     return !this.keyless && Boolean(this.username && this.password)
+  }
+
+  private rememberPosts(posts: readonly RedditPost[]): void {
+    posts.forEach((post) => {
+      this.recentPosts.delete(post.id)
+      this.recentPosts.set(post.id, post)
+    })
+    const overflow = this.recentPosts.size - RECENT_POSTS_CACHE_MAX
+    if (overflow > 0) {
+      Array.from(this.recentPosts.keys())
+        .slice(0, overflow)
+        .forEach((key) => {
+          this.recentPosts.delete(key)
+        })
+    }
+  }
+
+  private async withSessionArchiveFallback<T extends object>(
+    live: () => Promise<Either<RedditError, T>>,
+    archive: () => Promise<Either<RedditError, T>>,
+  ): Promise<Either<RedditError, T>> {
+    if (!this.hasSessionCookie()) {
+      return this.archiveRead(archive)
+    }
+    const liveResult = await live()
+    if (liveResult.isRight()) return liveResult
+    if (!isLiveForbidden(liveResult.value)) return liveResult
+    return this.archiveRead(archive)
   }
 
   isArchiveResult(value: object): boolean {
@@ -203,8 +318,8 @@ export class RedditClient {
         ...p,
         notice:
           sort === "new"
-            ? "Browser mode reads public content directly from Arctic Shift; these are the newest available archived posts."
-            : `Browser mode reads public content directly from Arctic Shift; these are the newest archived posts, not "${sort}" ranking. The ranking time filter is not applied.`,
+            ? "Live Reddit listing returned 403 or cookies are unavailable; showing the newest available archived posts from Arctic Shift."
+            : `Live Reddit listing returned 403 or cookies are unavailable; showing the newest archived posts from Arctic Shift, not "${sort}" ranking. The ranking time filter is not applied.`,
       }))
     })
   }
@@ -236,14 +351,83 @@ export class RedditClient {
   private determineBaseUrl(): string {
     switch (this.authMode) {
       case "authenticated":
+      case "browser":
+      case "session":
         return "https://oauth.reddit.com"
       case "anonymous":
-        return "https://www.reddit.com"
-      case "browser":
         return "https://www.reddit.com"
       case "auto":
         return this.hasCredentials ? "https://oauth.reddit.com" : "https://www.reddit.com"
     }
+  }
+
+  // Search is the one route oauth.reddit.com refuses the web client's bearer for; the Android app's works.
+  private sessionTokenKind(path: string): SessionTokenKind {
+    return path.includes("/search") ? "android" : "web"
+  }
+
+  private sessionUserAgent(kind: SessionTokenKind): string {
+    return kind === "android" ? SESSION_ANDROID_USER_AGENT : this.userAgent
+  }
+
+  private async ensureSessionToken(kind: SessionTokenKind): Promise<string> {
+    const cookie = this.getSessionCookie().orThrow(
+      new NotAuthenticatedError(
+        this.browserMode
+          ? "Browser mode requires auth-state.json or REDDIT_SESSION_COOKIE"
+          : "Web session mode requires REDDIT_SESSION_COOKIE",
+      ),
+    )
+
+    const now = Date.now()
+    const cached = kind === "android" ? this.androidToken : this.sessionToken
+    const expiry = kind === "android" ? this.androidTokenExpiry : this.sessionTokenExpiry
+    if (cached !== undefined && now < expiry) return cached
+
+    const clientId = kind === "android" ? SESSION_ANDROID_CLIENT_ID : SESSION_WEB_CLIENT_ID
+    const ua = this.sessionUserAgent(kind)
+    const response = await fetch(SESSION_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "User-Agent": ua,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Cookie: cookie,
+        Authorization: `Basic ${Buffer.from(`${clientId}:`).toString("base64")}`,
+      },
+      body: JSON.stringify({ scopes: ["*"] }),
+    })
+
+    if (!response.ok) {
+      const statusText = response.statusText !== "" ? response.statusText : "Unknown Error"
+      throw new HttpError(response.status, `Session authentication failed: ${response.status} ${statusText}`)
+    }
+
+    const data = (await response.json()) as { readonly access_token?: string }
+    const token = data.access_token
+    if (token === undefined || token === "") {
+      throw new NotAuthenticatedError("Session authentication failed: no access token returned")
+    }
+
+    // A signed-out or expired cookie still gets HTTP 200 with an anonymous "loid..." token.
+    const claims = jwtClaims(token).orUndefined()
+    if (claims?.sub?.startsWith("loid") === true) {
+      throw new NotAuthenticatedError("Session authentication failed: the session cookie is signed out or expired")
+    }
+
+    const expiresAt =
+      typeof claims?.exp === "number"
+        ? claims.exp * 1000 - SESSION_TOKEN_MARGIN_MS
+        : now + SESSION_TOKEN_FALLBACK_TTL_MS - SESSION_TOKEN_MARGIN_MS
+    if (kind === "android") {
+      this.androidToken = token
+      this.androidTokenExpiry = expiresAt
+    } else {
+      this.sessionToken = token
+      this.sessionTokenExpiry = expiresAt
+    }
+    this.authenticated = true
+    return token
   }
 
   // Low-level HTTP boundary. Returns Either<Error, Response>: a Right even for non-ok HTTP
@@ -262,46 +446,33 @@ export class RedditClient {
       }
 
       const requiresOAuth = this.authMode === "authenticated" || (this.authMode === "auto" && this.hasCredentials)
-      const isBrowserAuth = this.authMode === "browser"
+      const sessionKind = this.isSession ? this.sessionTokenKind(path) : undefined
 
-      if (requiresOAuth && (Date.now() >= this.tokenExpiry || !this.authenticated)) {
-        const authResult = await this.authenticate()
-        authResult.orThrow()
-      }
-
-      if (isBrowserAuth && !this.authenticated) {
+      if (this.isSession && sessionKind !== undefined) {
+        await this.ensureSessionToken(sessionKind)
+      } else if (requiresOAuth && (Date.now() >= this.tokenExpiry || !this.authenticated)) {
         const authResult = await this.authenticate()
         authResult.orThrow()
       }
 
       const headers: Record<string, string> = {
-        "User-Agent": this.userAgent,
-
+        "User-Agent": sessionKind !== undefined ? this.sessionUserAgent(sessionKind) : this.userAgent,
         ...(options.headers as Record<string, string> | undefined),
       }
 
-      if (requiresOAuth && this.accessToken !== undefined) {
+      if (this.isSession && sessionKind !== undefined) {
+        headers["Authorization"] = `Bearer ${await this.ensureSessionToken(sessionKind)}`
+      } else if (requiresOAuth && this.accessToken !== undefined) {
         headers["Authorization"] = `Bearer ${this.accessToken}`
-      }
-
-      if (isBrowserAuth) {
-        const cookie = browserAuth.getCookieHeader()
-        if (cookie !== null) {
-          headers["Cookie"] = cookie
-        }
-        if (method !== "GET") {
-          const modhash = await browserAuth.getModhash()
-          if (modhash !== null) {
-            headers["X-Modhash"] = modhash
-          }
-        }
       }
 
       const first = await this.fetchWithRetry(url, options, headers, path, 0)
 
       // 401 once-off re-auth, then retry the request (which itself honors 429 backoff).
       const response =
-        first.status === 401 && this.authenticated ? await this.retryUnauthorized(url, options, headers, path) : first
+        first.status === 401 && (this.authenticated || this.isSession)
+          ? await this.retryUnauthorized(url, options, headers, path)
+          : first
 
       // Cache successful read responses and return a fresh, readable Response.
       // (A fetch Response body can only be consumed once, so we re-wrap the text.)
@@ -323,12 +494,18 @@ export class RedditClient {
     headers: Record<string, string>,
     path: string,
   ): Promise<Response> {
-    if (this.browserMode) {
-      browserAuth.invalidateCache()
-      this.authenticated = false
-      const authResult = await this.authenticate()
-      authResult.orThrow()
-      return this.fetchWithRetry(url, options, { ...headers, Cookie: browserAuth.getCookieHeader() ?? "" }, path, 0)
+    if (this.isSession) {
+      if (this.browserMode) browserAuth.invalidateCache()
+      const kind = this.sessionTokenKind(path)
+      this.clearSessionTokens()
+      const token = await this.ensureSessionToken(kind)
+      return this.fetchWithRetry(
+        url,
+        options,
+        { ...headers, "User-Agent": this.sessionUserAgent(kind), Authorization: `Bearer ${token}` },
+        path,
+        0,
+      )
     }
     return this.fetchWithRetry(url, options, { ...headers, Authorization: await this.reauthorize() }, path, 0)
   }
@@ -339,19 +516,18 @@ export class RedditClient {
       return Right(undefined as void)
     }
 
-    if (this.authMode === "browser") {
-      if (browserAuth.hasAuth()) {
-        this.authenticated = true
-        return Right(undefined as void)
-      }
-      if (this.username !== undefined && this.password !== undefined) {
+    if (this.isSession) {
+      if (!this.hasSessionCookie() && this.browserMode && this.username !== undefined && this.password !== undefined) {
         const loginAttempt = await Try.async(async (): Promise<void> => {
           await browserAuth.login(this.username!, this.password!)
-          this.authenticated = true
+          await this.ensureSessionToken("web")
         })
         return loginAttempt.toEither((error) => error)
       }
-      return Left(new Error("Browser mode requires auth-state.json or REDDIT_USERNAME and REDDIT_PASSWORD"))
+      const attempt = await Try.async(async (): Promise<void> => {
+        await this.ensureSessionToken("web")
+      })
+      return attempt.toEither((error) => error)
     }
 
     if (this.authMode === "authenticated" && !this.hasCredentials) {
@@ -417,16 +593,20 @@ export class RedditClient {
   }
 
   private validateWriteAccess(): void {
-    if (this.authMode === "browser") {
-      if (!browserAuth.hasAuth()) {
-        throw new NotAuthenticatedError("Browser auth required but no auth-state.json found. Run login first.")
+    if (this.isSession) {
+      if (!this.hasSessionCookie()) {
+        throw new NotAuthenticatedError(
+          this.browserMode
+            ? "Browser auth required but no auth-state.json or REDDIT_SESSION_COOKIE found."
+            : "Session auth required but REDDIT_SESSION_COOKIE is missing.",
+        )
       }
       return
     }
     if (this.keyless) {
       throw new NotAuthenticatedError(
         "Write operations require OAuth credentials (REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET) " +
-          "in addition to REDDIT_USERNAME and REDDIT_PASSWORD.",
+          "in addition to REDDIT_USERNAME and REDDIT_PASSWORD, or browser/session cookies.",
       )
     }
     if (this.username === undefined || this.password === undefined) {
@@ -616,33 +796,39 @@ export class RedditClient {
   }
 
   async getUser(username: string): Promise<Either<RedditError, RedditUser>> {
-    if (this.browserMode) return this.archiveRead(() => this.arctic.getUser(username))
     if (this.keyless) return this.arctic.getUser(username)
-    const context = `Failed to get user info for ${username}`
-    const attempt = await Try.async(async (): Promise<RedditUser> => {
-      const response = (await this.makeRequest(`/user/${normalizeUsername(username)}/about.json`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
-      }
+    const liveRead = async (): Promise<Either<RedditError, RedditUser>> => {
+      const context = `Failed to get user info for ${username}`
+      const attempt = await Try.async(async (): Promise<RedditUser> => {
+        const response = (await this.makeRequest(`/user/${normalizeUsername(username)}/about.json`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
 
-      const json = (await response.json()) as RedditApiUserResponse
-      const { data } = json
+        const json = (await response.json()) as RedditApiUserResponse
+        const { data } = json
 
-      return {
-        name: data.name,
-        id: data.id,
-        commentKarma: data.comment_karma,
-        linkKarma: data.link_karma,
-        totalKarma: data.total_karma ?? data.comment_karma + data.link_karma,
-        isMod: data.is_mod,
-        isGold: data.is_gold,
-        isEmployee: data.is_employee,
-        createdUtc: data.created_utc,
-        profileUrl: `https://reddit.com/user/${data.name}`,
-      }
-    })
+        return {
+          name: data.name,
+          id: data.id,
+          commentKarma: data.comment_karma,
+          linkKarma: data.link_karma,
+          totalKarma: data.total_karma ?? data.comment_karma + data.link_karma,
+          isMod: data.is_mod,
+          isGold: data.is_gold,
+          isEmployee: data.is_employee,
+          createdUtc: data.created_utc,
+          profileUrl: `https://reddit.com/user/${data.name}`,
+        }
+      })
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, () => this.arctic.getUser(username))
+    }
+    return liveRead()
   }
 
   // Fetch + split a mixed user listing (saved/overview) into posts (t3) and comments (t1).
@@ -657,6 +843,7 @@ export class RedditClient {
       const posts = json.data.children
         .filter((child) => child.kind === "t3")
         .map((child) => parsePostData(child.data as RedditApiPostData))
+      this.rememberPosts(posts)
       const comments = json.data.children
         .filter((child) => child.kind === "t1")
         .map((child) => parseCommentData(child.data as RedditApiCommentTreeData))
@@ -670,11 +857,11 @@ export class RedditClient {
     options: { readonly limit?: number; readonly after?: string } = {},
   ): Promise<Either<RedditError, UserContent>> {
     if (this.keyless) return this.requiresOAuthError("get_my_overview")
-    const username = this.browserMode ? await this.resolveOwnUsername() : this.username
+    const username = this.isSession ? await this.resolveOwnUsername() : this.username
     if (username === undefined) {
       return Left(
         new NotAuthenticatedError(
-          this.browserMode
+          this.isSession
             ? "Fetching your overview requires a logged-in Reddit account"
             : "Fetching your overview requires REDDIT_USERNAME",
         ),
@@ -695,11 +882,11 @@ export class RedditClient {
     options: { readonly limit?: number; readonly after?: string } = {},
   ): Promise<Either<RedditError, UserContent>> {
     if (this.keyless) return this.requiresOAuthError("get_my_saved")
-    const username = this.browserMode ? await this.resolveOwnUsername() : this.username
+    const username = this.isSession ? await this.resolveOwnUsername() : this.username
     if (username === undefined) {
       return Left(
         new NotAuthenticatedError(
-          this.browserMode
+          this.isSession
             ? "Fetching saved content requires a logged-in Reddit account"
             : "Fetching saved content requires REDDIT_USERNAME",
         ),
@@ -716,24 +903,24 @@ export class RedditClient {
     )
   }
 
-  // Cookie sessions use the browser endpoint; OAuth uses /api/v1/me.
+  // OAuth and web-session bearer tokens both use /api/v1/me.
   async getMe(): Promise<Either<RedditError, RedditUser>> {
     if (this.keyless) return this.requiresOAuthError("get_me")
-    if (!this.browserMode && this.username === undefined) {
+    if (!this.isSession && this.username === undefined) {
       return Left(new NotAuthenticatedError("Fetching your account requires REDDIT_USERNAME"))
     }
     const context = "Failed to get authenticated user info"
     const attempt = await Try.async(async (): Promise<RedditUser> => {
-      const response = (await this.makeRequest(this.browserMode ? "/api/me.json" : "/api/v1/me")).orThrow()
+      const response = (await this.makeRequest("/api/v1/me")).orThrow()
       if (!response.ok) {
         throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
       }
 
-      const json = (await response.json()) as RedditApiMeResponse & { data?: RedditApiMeResponse }
-      const data = this.browserMode ? json.data : json
+      const data = (await response.json()) as RedditApiMeResponse
       if (!data?.name) {
         throw new NotAuthenticatedError("Reddit did not return a logged-in account; refresh auth-state.json")
       }
+      this.cachedUsername = data.name
       return {
         name: data.name,
         id: data.id,
@@ -752,46 +939,52 @@ export class RedditClient {
   }
 
   async getSubredditInfo(subredditName: string): Promise<Either<RedditError, RedditSubreddit>> {
-    if (this.browserMode) return this.archiveRead(() => this.arctic.getSubredditInfo(subredditName))
     if (this.keyless) return this.arctic.getSubredditInfo(subredditName)
-    const context = `Failed to get subreddit info for ${subredditName}`
-    const attempt = await Try.async(async (): Promise<RedditSubreddit> => {
-      const response = (await this.makeRequest(`/r/${normalizeSubreddit(subredditName)}/about.json`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
-      }
+    const liveRead = async (): Promise<Either<RedditError, RedditSubreddit>> => {
+      const context = `Failed to get subreddit info for ${subredditName}`
+      const attempt = await Try.async(async (): Promise<RedditSubreddit> => {
+        const response = (await this.makeRequest(`/r/${normalizeSubreddit(subredditName)}/about.json`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
 
-      const json = (await response.json()) as RedditApiSubredditResponse
-      return parseSubredditData(json.data)
-    })
+        const json = (await response.json()) as RedditApiSubredditResponse
+        return parseSubredditData(json.data)
+      })
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, () => this.arctic.getSubredditInfo(subredditName))
+    }
+    return liveRead()
   }
 
   async getSubredditRules(subreddit: string): Promise<Either<RedditError, readonly RedditRule[]>> {
-    if (this.browserMode) return this.archiveRead(() => this.arctic.getSubredditRules(subreddit))
     if (this.keyless) return this.arctic.getSubredditRules(subreddit)
-    const context = `Failed to get rules for r/${subreddit}`
-    const attempt = await Try.async(async (): Promise<readonly RedditRule[]> => {
-      const response = (await this.makeRequest(`/r/${normalizeSubreddit(subreddit)}/about/rules.json`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
-      }
+    const liveRead = async (): Promise<Either<RedditError, readonly RedditRule[]>> => {
+      const context = `Failed to get rules for r/${subreddit}`
+      const attempt = await Try.async(async (): Promise<readonly RedditRule[]> => {
+        const response = (await this.makeRequest(`/r/${normalizeSubreddit(subreddit)}/about/rules.json`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
 
-      const json = (await response.json()) as RedditApiRulesResponse
-      return json.rules.map(parseRuleData)
-    })
+        const json = (await response.json()) as RedditApiRulesResponse
+        return json.rules.map(parseRuleData)
+      })
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, () => this.arctic.getSubredditRules(subreddit))
+    }
+    return liveRead()
   }
 
   async getPostFlairs(subreddit: string): Promise<Either<RedditError, readonly RedditFlair[]>> {
-    if (this.browserMode)
-      return Left(
-        new ValidationError(
-          "Arctic Shift does not provide live post flair templates. Public live reads are disabled in browser mode.",
-        ),
-      )
     if (this.keyless) return this.requiresOAuthError("get_post_flairs")
     const context = `Failed to get post flairs for r/${subreddit}`
     const attempt = await Try.async(async (): Promise<readonly RedditFlair[]> => {
@@ -818,34 +1011,46 @@ export class RedditClient {
     limit: number = 10,
     after?: string,
   ): Promise<Either<RedditError, Page<RedditPost>>> {
-    if (this.browserMode) return this.archiveRead(() => this.archiveListing(subreddit, "top", limit, after))
     if (this.keyless) {
       return this.keylessListing(subreddit, "top", timeFilter, limit, after)
     }
 
-    const params = new URLSearchParams({
-      t: timeFilter,
-      limit: limit.toString(),
-    })
-    if (after !== undefined) {
-      params.set("after", after)
+    const archivable = subreddit.trim() !== "" && !subreddit.includes("+")
+    if (this.isSession && after !== undefined && isArchiveCursor(after) && archivable) {
+      return this.archiveRead(() => this.archiveListing(subreddit, "top", limit, after))
     }
-    const context = `Failed to get top posts for ${subreddit !== "" ? subreddit : "home"}`
 
-    const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
-      const name = normalizeSubreddit(subreddit)
-      const endpoint = name !== "" ? `/r/${name}/top.json` : "/top.json"
-      const response = (await this.makeRequest(`${endpoint}?${params}`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `Failed to get top posts: HTTP ${response.status}`)
+    const liveRead = async (): Promise<Either<RedditError, Page<RedditPost>>> => {
+      const params = new URLSearchParams({
+        t: timeFilter,
+        limit: limit.toString(),
+      })
+      if (after !== undefined) {
+        params.set("after", after)
       }
+      const context = `Failed to get top posts for ${subreddit !== "" ? subreddit : "home"}`
 
-      const json = (await response.json()) as RedditApiListingResponse<RedditApiPostData>
-      const items = json.data.children.map((child) => parsePostData(child.data))
-      return { items, ...listingCursor(json.data) }
-    })
+      const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
+        const name = normalizeSubreddit(subreddit)
+        const endpoint = name !== "" ? `/r/${name}/top.json` : "/top.json"
+        const response = (await this.makeRequest(`${endpoint}?${params}`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `Failed to get top posts: HTTP ${response.status}`)
+        }
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+        const json = (await response.json()) as RedditApiListingResponse<RedditApiPostData>
+        const items = json.data.children.map((child) => parsePostData(child.data))
+        this.rememberPosts(items)
+        return { items, ...listingCursor(json.data) }
+      })
+
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession && archivable) {
+      return this.withSessionArchiveFallback(liveRead, () => this.archiveListing(subreddit, "top", limit, after))
+    }
+    return liveRead()
   }
 
   async browseSubreddit(
@@ -860,76 +1065,100 @@ export class RedditClient {
       return Left(new ValidationError(`Invalid sort "${sort}". Valid options are: ${validSorts.join(", ")}`))
     }
 
-    if (this.browserMode) return this.archiveRead(() => this.archiveListing(subreddit, sort, limit, after))
     if (this.keyless) {
       return this.keylessListing(subreddit, sort, timeFilter, limit, after)
     }
 
-    const params = new URLSearchParams({ limit: limit.toString() })
-    // The time filter only applies to top/controversial listings.
-    if (sort === "top" || sort === "controversial") {
-      params.set("t", timeFilter)
+    const archivable = subreddit.trim() !== "" && !subreddit.includes("+")
+    if (this.isSession && after !== undefined && isArchiveCursor(after) && archivable) {
+      return this.archiveRead(() => this.archiveListing(subreddit, sort, limit, after))
     }
-    if (after !== undefined) {
-      params.set("after", after)
-    }
-    const home = subreddit !== "" ? subreddit : "home"
-    const context = `Failed to browse r/${home} (${sort})`
 
-    const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
-      const name = normalizeSubreddit(subreddit)
-      const endpoint = name !== "" ? `/r/${name}/${sort}.json` : `/${sort}.json`
-      const response = (await this.makeRequest(`${endpoint}?${params}`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `Failed to browse r/${home}: HTTP ${response.status}`)
+    const liveRead = async (): Promise<Either<RedditError, Page<RedditPost>>> => {
+      const params = new URLSearchParams({ limit: limit.toString() })
+      // The time filter only applies to top/controversial listings.
+      if (sort === "top" || sort === "controversial") {
+        params.set("t", timeFilter)
       }
+      if (after !== undefined) {
+        params.set("after", after)
+      }
+      const home = subreddit !== "" ? subreddit : "home"
+      const context = `Failed to browse r/${home} (${sort})`
 
-      const json = (await response.json()) as RedditApiListingResponse<RedditApiPostData>
-      const items = json.data.children.map((child) => parsePostData(child.data))
-      return { items, ...listingCursor(json.data) }
-    })
+      const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
+        const name = normalizeSubreddit(subreddit)
+        const endpoint = name !== "" ? `/r/${name}/${sort}.json` : `/${sort}.json`
+        const response = (await this.makeRequest(`${endpoint}?${params}`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `Failed to browse r/${home}: HTTP ${response.status}`)
+        }
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+        const json = (await response.json()) as RedditApiListingResponse<RedditApiPostData>
+        const items = json.data.children.map((child) => parsePostData(child.data))
+        this.rememberPosts(items)
+        return { items, ...listingCursor(json.data) }
+      })
+
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession && archivable) {
+      return this.withSessionArchiveFallback(liveRead, () => this.archiveListing(subreddit, sort, limit, after))
+    }
+    return liveRead()
   }
 
   async getPost(postId: string, subreddit?: string): Promise<Either<RedditError, RedditPost>> {
-    if (this.browserMode) return this.archiveRead(() => this.arctic.getPost(postId))
     if (this.keyless) return this.arctic.getPost(postId)
-    const context = `Failed to get post with ID ${postId}`
+    const id = normalizeThingId(postId)
+    const liveRead = async (): Promise<Either<RedditError, RedditPost>> => {
+      const context = `Failed to get post with ID ${postId}`
 
-    const attempt = await Try.async(async (): Promise<RedditPost> => {
-      const id = normalizeThingId(postId)
-      const endpoint = Option(subreddit).fold(
-        () => `/api/info.json?id=t3_${id}`,
-        (sr) => `/r/${normalizeSubreddit(sr)}/comments/${id}.json`,
-      )
-      const response = (await this.makeRequest(endpoint)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+      const attempt = await Try.async(async (): Promise<RedditPost> => {
+        const endpoint = Option(subreddit).fold(
+          () => `/api/info.json?id=t3_${id}`,
+          (sr) => `/r/${normalizeSubreddit(sr)}/comments/${id}.json`,
+        )
+        const response = (await this.makeRequest(endpoint)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
+
+        if (subreddit !== undefined) {
+          const json = (await response.json()) as [RedditApiListingResponse<RedditApiPostData>, unknown]
+          const post = parsePostData(json[0].data.children[0].data)
+          this.rememberPosts([post])
+          return post
+        }
+
+        const json = (await response.json()) as RedditApiInfoResponse
+        if (json.data.children.length === 0) {
+          throw new NotFoundError(`Post with ID ${postId} not found`)
+        }
+        const post = parsePostData(json.data.children[0].data)
+        this.rememberPosts([post])
+        return post
+      })
+
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      if (!this.hasSessionCookie()) {
+        return this.archiveRead(() => this.arctic.getPost(postId))
       }
-
-      if (subreddit !== undefined) {
-        const json = (await response.json()) as [RedditApiListingResponse<RedditApiPostData>, unknown]
-        return parsePostData(json[0].data.children[0].data)
-      }
-
-      const json = (await response.json()) as RedditApiInfoResponse
-      if (json.data.children.length === 0) {
-        throw new NotFoundError(`Post with ID ${postId} not found`)
-      }
-      return parsePostData(json.data.children[0].data)
-    })
-
-    return attempt.toEither((error) => classifyRedditError(error, context))
+      const liveResult = await liveRead()
+      if (liveResult.isRight()) return liveResult
+      if (!isLiveForbidden(liveResult.value)) return liveResult
+      const cached = this.recentPosts.get(id)
+      if (cached !== undefined) return Right(cached)
+      return this.archiveRead(() => this.arctic.getPost(postId))
+    }
+    return liveRead()
   }
 
   async getTrendingSubreddits(limit: number = 5): Promise<Either<RedditError, readonly string[]>> {
-    if (this.browserMode)
-      return Left(
-        new ValidationError(
-          "Arctic Shift does not provide current trending subreddits. Use a named subreddit to browse archived posts.",
-        ),
-      )
     if (this.keyless) return this.requiresOAuthError("get_trending_subreddits")
     const params = new URLSearchParams({ limit: limit.toString() })
     const context = `Failed to get trending subreddits`
@@ -1016,7 +1245,8 @@ export class RedditClient {
     const attempt = await Try.async(async (): Promise<boolean> => {
       const response = (await this.makeRequest(`/api/info.json?id=t3_${normalizeThingId(postId)}`)).orThrow()
       if (!response.ok) {
-        return false
+        // On datacenter IPs /api/info may return 403 even for valid posts; don't falsely block replies.
+        return this.isSession && response.status === 403
       }
 
       const json = (await response.json()) as RedditApiInfoResponse
@@ -1065,7 +1295,7 @@ export class RedditClient {
 
       if (json.json.data?.things !== undefined && json.json.data.things.length > 0) {
         const commentData = json.json.data.things[0].data
-        const author = this.username ?? "[unknown]"
+        const author = (this.isSession ? await this.resolveOwnUsername() : this.username) ?? "[unknown]"
         return {
           id: commentData.id,
           author,
@@ -1232,17 +1462,17 @@ export class RedditClient {
     return this.setSaved(thingId, false)
   }
 
-  // Who am I? Uses the configured OAuth username; in browser (cookie) mode resolves from
-  // /api/me.json once and caches the answer. Returns undefined when identity is unknowable.
+  // Who am I? Uses the configured OAuth username; in session/browser mode always resolves from
+  // /api/v1/me once and caches the answer. Returns undefined when identity is unknowable.
   // eslint-disable-next-line functype/prefer-option -- undefined intentionally means "unknowable, skip the check"
   private async resolveOwnUsername(): Promise<string | undefined> {
-    if (!this.browserMode && this.username !== undefined) return this.username
+    if (!this.isSession && this.username !== undefined) return this.username
     if (this.cachedUsername !== undefined) return this.cachedUsername
     const attempt = await Try.async(async (): Promise<string | undefined> => {
-      const response = (await this.makeRequest("/api/me.json")).orThrow()
+      const response = (await this.makeRequest("/api/v1/me")).orThrow()
       if (!response.ok) return undefined
-      const json = (await response.json()) as { readonly data?: { readonly name?: string } }
-      return json.data?.name
+      const json = (await response.json()) as { readonly name?: string }
+      return json.name
     })
     this.cachedUsername = attempt.orElse(undefined)
     return this.cachedUsername
@@ -1342,46 +1572,58 @@ export class RedditClient {
     } = {},
   ): Promise<Either<RedditError, Page<RedditPost>>> {
     const { subreddit, sort = "relevance", timeFilter = "all", limit = 25, type = "link", after, before } = options
-    if (this.browserMode) return this.archiveRead(() => this.archiveSearch(query, options))
     if (this.keyless) {
       const page = await this.keylessSearch(query, type, { subreddit, limit, after, timeFilter })
       // "relevance" is the tool's default, so it isn't flagged; the tool header names the archive order instead.
       return type === "sr" || sort === "relevance" ? page : page.map((p) => withIgnoredSortNotice(p, sort))
     }
-    const params = new URLSearchParams({
-      q: query,
-      sort,
-      t: timeFilter,
-      limit: limit.toString(),
-      type,
-      ...(subreddit !== undefined ? { restrict_sr: "true" } : {}),
-      ...(after !== undefined ? { after } : {}),
-      ...(before !== undefined ? { before } : {}),
-    })
-    const context = `Failed to search Reddit for: ${query}`
 
-    const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
-      const endpoint = Option(subreddit).fold(
-        () => "/search.json",
-        (sr) => `/r/${normalizeSubreddit(sr)}/search.json`,
-      )
-      const response = (await this.makeRequest(`${endpoint}?${params}`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `Failed to search Reddit: HTTP ${response.status}`)
-      }
+    if (this.isSession && after !== undefined && isArchiveCursor(after)) {
+      return this.archiveRead(() => this.archiveSearch(query, options))
+    }
 
-      const json = (await response.json()) as RedditApiListingResponse<Record<string, unknown>>
-
-      const items = json.data.children.flatMap((child): readonly RedditPost[] => {
-        if (child.kind === "t3") return [parsePostData(child.data as RedditApiPostData)]
-        if (child.kind === "t5") return [parseSubredditSearchData(child.data as RedditApiSubredditResponse["data"])]
-        if (child.kind === "t2") return [parseUserSearchData(child.data as RedditApiUserResponse["data"])]
-        return []
+    const liveRead = async (): Promise<Either<RedditError, Page<RedditPost>>> => {
+      const params = new URLSearchParams({
+        q: query,
+        sort,
+        t: timeFilter,
+        limit: limit.toString(),
+        type,
+        ...(subreddit !== undefined ? { restrict_sr: "true" } : {}),
+        ...(after !== undefined ? { after } : {}),
+        ...(before !== undefined ? { before } : {}),
       })
-      return { items, ...listingCursor(json.data) }
-    })
+      const context = `Failed to search Reddit for: ${query}`
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+      const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
+        const endpoint = Option(subreddit).fold(
+          () => "/search.json",
+          (sr) => `/r/${normalizeSubreddit(sr)}/search.json`,
+        )
+        const response = (await this.makeRequest(`${endpoint}?${params}`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `Failed to search Reddit: HTTP ${response.status}`)
+        }
+
+        const json = (await response.json()) as RedditApiListingResponse<Record<string, unknown>>
+
+        const items = json.data.children.flatMap((child): readonly RedditPost[] => {
+          if (child.kind === "t3") return [parsePostData(child.data as RedditApiPostData)]
+          if (child.kind === "t5") return [parseSubredditSearchData(child.data as RedditApiSubredditResponse["data"])]
+          if (child.kind === "t2") return [parseUserSearchData(child.data as RedditApiUserResponse["data"])]
+          return []
+        })
+        this.rememberPosts(items.filter(() => type === "link"))
+        return { items, ...listingCursor(json.data) }
+      })
+
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, () => this.archiveSearch(query, options))
+    }
+    return liveRead()
   }
 
   async getPostComments(
@@ -1392,36 +1634,43 @@ export class RedditClient {
       readonly limit?: number
     } = {},
   ): Promise<Either<RedditError, PostComments>> {
-    if (this.browserMode) return this.archiveRead(() => this.arctic.getPostComments(postId, options.limit))
     if (this.keyless) return this.arctic.getPostComments(postId, options.limit)
     const { sort = "best", limit = 100 } = options
-    const params = new URLSearchParams({
-      sort,
-      limit: limit.toString(),
-    })
-    const context = `Failed to get comments for post ${postId}`
+    const liveRead = async (): Promise<Either<RedditError, PostComments>> => {
+      const params = new URLSearchParams({
+        sort,
+        limit: limit.toString(),
+      })
+      const context = `Failed to get comments for post ${postId}`
 
-    const attempt = await Try.async(async (): Promise<PostComments> => {
-      const response = (
-        await this.makeRequest(
-          `/r/${normalizeSubreddit(subreddit)}/comments/${normalizeThingId(postId)}.json?${params}`,
-        )
-      ).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `Failed to get comments: HTTP ${response.status}`)
-      }
+      const attempt = await Try.async(async (): Promise<PostComments> => {
+        const response = (
+          await this.makeRequest(
+            `/r/${normalizeSubreddit(subreddit)}/comments/${normalizeThingId(postId)}.json?${params}`,
+          )
+        ).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `Failed to get comments: HTTP ${response.status}`)
+        }
 
-      const json = (await response.json()) as RedditApiPostCommentsResponse
+        const json = (await response.json()) as RedditApiPostCommentsResponse
 
-      const postData = json[0].data.children[0].data
-      const post = parsePostData(postData)
+        const postData = json[0].data.children[0].data
+        const post = parsePostData(postData)
+        this.rememberPosts([post])
 
-      const comments = parseCommentTree(json[1].data.children, post.title)
+        const comments = parseCommentTree(json[1].data.children, post.title)
 
-      return { post, comments, moreIds: collectMoreIds(json[1].data.children) }
-    })
+        return { post, comments, moreIds: collectMoreIds(json[1].data.children) }
+      })
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, () => this.arctic.getPostComments(postId, options.limit))
+    }
+    return liveRead()
   }
 
   // Expand "load more" comment stubs via /api/morechildren. `commentIds` are the ids from a
@@ -1430,29 +1679,35 @@ export class RedditClient {
     linkId: string,
     commentIds: readonly string[],
   ): Promise<Either<RedditError, readonly RedditComment[]>> {
-    if (this.browserMode) return this.archiveRead(() => this.arctic.getComments(commentIds))
     if (this.keyless) return this.arctic.getComments(commentIds)
-    const context = `Failed to expand comments for ${linkId}`
+    const liveRead = async (): Promise<Either<RedditError, readonly RedditComment[]>> => {
+      const context = `Failed to expand comments for ${linkId}`
 
-    const attempt = await Try.async(async (): Promise<readonly RedditComment[]> => {
-      const params = new URLSearchParams({
-        api_type: "json",
-        link_id: normalizeFullname(linkId, "t3"),
-        children: commentIds.map((id) => normalizeThingId(id)).join(","),
+      const attempt = await Try.async(async (): Promise<readonly RedditComment[]> => {
+        const params = new URLSearchParams({
+          api_type: "json",
+          link_id: normalizeFullname(linkId, "t3"),
+          children: commentIds.map((id) => normalizeThingId(id)).join(","),
+        })
+        const response = (await this.makeRequest(`/api/morechildren?${params}`)).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
+
+        const json = (await response.json()) as RedditApiMoreChildrenResponse
+        const things = json.json.data?.things ?? []
+        return things
+          .filter((thing) => thing.kind === "t1" && thing.data.body !== undefined)
+          .map((thing) => parseCommentData(thing.data))
       })
-      const response = (await this.makeRequest(`/api/morechildren?${params}`)).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
-      }
 
-      const json = (await response.json()) as RedditApiMoreChildrenResponse
-      const things = json.json.data?.things ?? []
-      return things
-        .filter((thing) => thing.kind === "t1" && thing.data.body !== undefined)
-        .map((thing) => parseCommentData(thing.data))
-    })
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, () => this.arctic.getComments(commentIds))
+    }
+    return liveRead()
   }
 
   async getUserPosts(
@@ -1464,45 +1719,59 @@ export class RedditClient {
       readonly after?: string
     } = {},
   ): Promise<Either<RedditError, Page<RedditPost>>> {
-    if (this.browserMode)
-      return this.archiveRead(() =>
-        this.archiveCursorRead(options.after, async () =>
-          (await this.arctic.getUserPosts(username, options.limit, options.after)).map((p) =>
-            withIgnoredSortNotice(p, options.sort),
-          ),
-        ),
-      )
     if (this.keyless) {
       const page = await this.arctic.getUserPosts(username, options.limit, options.after)
       return page.map((p) => withIgnoredSortNotice(p, options.sort))
     }
-    const { sort = "new", timeFilter = "all", limit = 25, after } = options
 
-    const params = new URLSearchParams({
-      sort,
-      t: timeFilter,
-      limit: limit.toString(),
-    })
-    if (after !== undefined) {
-      params.set("after", after)
+    const archiveRead = () =>
+      this.archiveCursorRead(options.after, async () =>
+        (await this.arctic.getUserPosts(username, options.limit, options.after)).map((p) =>
+          withIgnoredSortNotice(p, options.sort),
+        ),
+      )
+
+    if (this.isSession && options.after !== undefined && isArchiveCursor(options.after)) {
+      return this.archiveRead(archiveRead)
     }
-    const context = `Failed to get posts for user ${username}`
 
-    const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
-      const response = (
-        await this.makeRequest(`/user/${normalizeUsername(username)}/submitted.json?${params}`)
-      ).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+    const liveRead = async (): Promise<Either<RedditError, Page<RedditPost>>> => {
+      const { sort = "new", timeFilter = "all", limit = 25, after } = options
+
+      const params = new URLSearchParams({
+        sort,
+        t: timeFilter,
+        limit: limit.toString(),
+      })
+      if (after !== undefined) {
+        params.set("after", after)
       }
+      const context = `Failed to get posts for user ${username}`
 
-      const json = (await response.json()) as RedditApiListingResponse<RedditApiPostData>
+      const attempt = await Try.async(async (): Promise<Page<RedditPost>> => {
+        const response = (
+          await this.makeRequest(`/user/${normalizeUsername(username)}/submitted.json?${params}`)
+        ).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
 
-      const items = json.data.children.filter((child) => child.kind === "t3").map((child) => parsePostData(child.data))
-      return { items, ...listingCursor(json.data) }
-    })
+        const json = (await response.json()) as RedditApiListingResponse<RedditApiPostData>
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+        const items = json.data.children
+          .filter((child) => child.kind === "t3")
+          .map((child) => parsePostData(child.data))
+        this.rememberPosts(items)
+        return { items, ...listingCursor(json.data) }
+      })
+
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, archiveRead)
+    }
+    return liveRead()
   }
 
   async getUserComments(
@@ -1514,47 +1783,58 @@ export class RedditClient {
       readonly after?: string
     } = {},
   ): Promise<Either<RedditError, Page<RedditComment>>> {
-    if (this.browserMode)
-      return this.archiveRead(() =>
-        this.archiveCursorRead(options.after, async () =>
-          (await this.arctic.getUserComments(username, options.limit, options.after)).map((p) =>
-            withIgnoredSortNotice(p, options.sort),
-          ),
-        ),
-      )
     if (this.keyless) {
       const page = await this.arctic.getUserComments(username, options.limit, options.after)
       return page.map((p) => withIgnoredSortNotice(p, options.sort))
     }
-    const { sort = "new", timeFilter = "all", limit = 25, after } = options
 
-    const params = new URLSearchParams({
-      sort,
-      t: timeFilter,
-      limit: limit.toString(),
-    })
-    if (after !== undefined) {
-      params.set("after", after)
+    const archiveRead = () =>
+      this.archiveCursorRead(options.after, async () =>
+        (await this.arctic.getUserComments(username, options.limit, options.after)).map((p) =>
+          withIgnoredSortNotice(p, options.sort),
+        ),
+      )
+
+    if (this.isSession && options.after !== undefined && isArchiveCursor(options.after)) {
+      return this.archiveRead(archiveRead)
     }
-    const context = `Failed to get comments for user ${username}`
 
-    const attempt = await Try.async(async (): Promise<Page<RedditComment>> => {
-      const response = (
-        await this.makeRequest(`/user/${normalizeUsername(username)}/comments.json?${params}`)
-      ).orThrow()
-      if (!response.ok) {
-        throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+    const liveRead = async (): Promise<Either<RedditError, Page<RedditComment>>> => {
+      const { sort = "new", timeFilter = "all", limit = 25, after } = options
+
+      const params = new URLSearchParams({
+        sort,
+        t: timeFilter,
+        limit: limit.toString(),
+      })
+      if (after !== undefined) {
+        params.set("after", after)
       }
+      const context = `Failed to get comments for user ${username}`
 
-      const json = (await response.json()) as RedditApiListingResponse<RedditApiCommentTreeData>
+      const attempt = await Try.async(async (): Promise<Page<RedditComment>> => {
+        const response = (
+          await this.makeRequest(`/user/${normalizeUsername(username)}/comments.json?${params}`)
+        ).orThrow()
+        if (!response.ok) {
+          throw new HttpError(response.status, `${context}: HTTP ${response.status}`)
+        }
 
-      const items = json.data.children
-        .filter((child) => child.kind === "t1")
-        .map((child) => parseCommentData(child.data))
-      return { items, ...listingCursor(json.data) }
-    })
+        const json = (await response.json()) as RedditApiListingResponse<RedditApiCommentTreeData>
 
-    return attempt.toEither((error) => classifyRedditError(error, context))
+        const items = json.data.children
+          .filter((child) => child.kind === "t1")
+          .map((child) => parseCommentData(child.data))
+        return { items, ...listingCursor(json.data) }
+      })
+
+      return attempt.toEither((error) => classifyRedditError(error, context))
+    }
+
+    if (this.isSession) {
+      return this.withSessionArchiveFallback(liveRead, archiveRead)
+    }
+    return liveRead()
   }
 }
 

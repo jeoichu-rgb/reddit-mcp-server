@@ -1,11 +1,12 @@
 import crypto from "crypto"
 import dotenv from "dotenv"
+import fs from "fs"
 import { Option } from "functype"
 import { type ContentResult, createServer, getRequestHeader } from "somamcp/node"
 import { z } from "zod"
 
 import { browserAuth } from "./client/browser-auth"
-import { getRedditClient, initializeRedditClient } from "./client/reddit-client"
+import { DEFAULT_SESSION_USER_AGENT, getRedditClient, initializeRedditClient } from "./client/reddit-client"
 import type {
   BotDisclosureConfig,
   CacheConfig,
@@ -48,7 +49,11 @@ function validateUserAgent(userAgent: string, username?: string): void {
   }
 }
 
-function buildUserAgent(customAgent?: string, username?: string): string {
+function buildUserAgent(customAgent?: string, username?: string, authMode?: RedditAuthMode): string {
+  if (authMode === "browser" || authMode === "session") {
+    return customAgent ?? DEFAULT_SESSION_USER_AGENT
+  }
+
   if (customAgent !== undefined) {
     validateUserAgent(customAgent, username)
     return customAgent
@@ -65,6 +70,16 @@ function buildUserAgent(customAgent?: string, username?: string): string {
     "[Setup] No REDDIT_USERNAME set — using anonymous User-Agent. Set REDDIT_USERNAME for a personalized agent.",
   )
   return fallbackAgent
+}
+
+function readSessionCookieEnv(): Option<string> {
+  const inline = readEnv("REDDIT_SESSION_COOKIE")
+  if (inline.isSome()) return inline
+  return readEnv("REDDIT_SESSION_COOKIE_FILE").flatMap((filePath) => {
+    if (!fs.existsSync(filePath)) return Option.none<string>()
+    const content = fs.readFileSync(filePath, "utf-8").trim()
+    return content !== "" ? Option(content) : Option.none<string>()
+  })
 }
 
 // Safe mode configuration
@@ -220,11 +235,12 @@ async function setupRedditClient() {
   const password = readEnv("REDDIT_PASSWORD").orUndefined()
   const authMode = readEnv("REDDIT_AUTH_MODE").orElse("auto") as RedditAuthMode
   const safeMode = readEnv("REDDIT_SAFE_MODE").orElse("standard") as RedditSafeMode
+  const sessionCookie = readSessionCookieEnv().orUndefined()
 
   // Validate auth mode
-  if (!["auto", "authenticated", "anonymous", "browser"].includes(authMode)) {
+  if (!["auto", "authenticated", "anonymous", "browser", "session"].includes(authMode)) {
     console.error(`[Error] Invalid REDDIT_AUTH_MODE: ${authMode}`)
-    console.error("[Error] Valid options are: auto, authenticated, anonymous, browser")
+    console.error("[Error] Valid options are: auto, authenticated, anonymous, browser, session")
     process.exit(1)
   }
 
@@ -241,10 +257,15 @@ async function setupRedditClient() {
     process.exit(1)
   }
 
+  if (authMode === "session" && sessionCookie === undefined) {
+    console.error("[Error] Session mode requires REDDIT_SESSION_COOKIE or REDDIT_SESSION_COOKIE_FILE")
+    process.exit(1)
+  }
+
   // For auto/anonymous, credentials are optional
 
-  // Build user-agent (auto-format with username if available)
-  const userAgent = buildUserAgent(customUserAgent, username)
+  // Build user-agent (auto-format with username if available, or browser UA for session/browser modes)
+  const userAgent = buildUserAgent(customUserAgent, username, authMode)
 
   // Build safe mode config
   const safeModeConfig = buildSafeModeConfig(safeMode)
@@ -289,6 +310,7 @@ async function setupRedditClient() {
     username,
     password,
     authMode,
+    sessionCookie: authMode === "session" || authMode === "browser" ? sessionCookie : undefined,
     safeMode: safeModeConfig,
     botDisclosure: botDisclosureConfig,
     cache: cacheConfig,
@@ -305,9 +327,9 @@ async function setupRedditClient() {
     )
   }
 
-  if (client.browserMode) {
+  if (client.isSession) {
     console.error(
-      "[Setup] Browser mode — public content uses Arctic Shift; account access and writes (including auto-upvotes) use auth-state.json.",
+      "[Setup] Web-session mode — exchanges browser cookies for short-lived OAuth bearers on oauth.reddit.com, with Arctic Shift archive fallback when an endpoint returns 403.",
     )
   } else if (client.keyless) {
     console.error("[Setup] Keyless mode — no OAuth credentials detected.")
@@ -421,7 +443,7 @@ Available capabilities:
 
 For write operations (posting, replying, editing, deleting), configure browser cookies or OAuth with REDDIT_USERNAME and REDDIT_PASSWORD.
 
-Browser mode reads public posts, comments, profiles, communities and search directly from Arctic Shift. Post search requires a subreddit; global search, live rankings and live flair templates are unavailable. Cookies authenticate account/private reads and writes, including the configured auto-upvote on opening a post. With write authentication configured, get_reddit_post attempts to upvote archived posts too, so the account owner can see the reading history on Reddit. Voting failure does not block reading. Archive results do not contain current per-account seen/vote state.
+Browser/session mode exchanges browser cookies for short-lived OAuth bearers on oauth.reddit.com (auto-refreshed before expiry) to read live rankings (hot/top/rising/controversial), home feed, profiles, communities, search (including global search), and writes. When an endpoint is blocked (HTTP 403) — such as comments or /new on datacenter IPs — public reads automatically fall back to the Arctic Shift archive. With write authentication configured, get_reddit_post attempts to upvote opened posts (including cached/archived posts) as a reading-history marker; voting failure does not block reading. Live listings mark upvoted posts with [SEEN] and support skip_seen=true.
 
 Seen-post tracking for live OAuth reads only: opening a post (get_reddit_post) auto-upvotes it. Subsequent browse_subreddit / get_top_posts calls mark upvoted posts with [SEEN]. When you encounter [SEEN] posts in a listing, skip them — they are posts you already read in a previous session. Use skip_seen=true to filter them out server-side, or simply do not open them again. If an entire subreddit returns only [SEEN] posts, move on to the next subreddit or page instead of re-reading old content.
 
@@ -478,8 +500,8 @@ server.addTool({
 - Read Source: ${client.fold(
       () => "Unknown",
       (c) =>
-        c.browserMode
-          ? "Arctic Shift archive (public content)"
+        c.isSession
+          ? "Web session (OAuth bearer from browser cookie, with Arctic Shift archive fallback)"
           : c.keyless
             ? "Keyless (RSS feeds + Arctic Shift archive; scores lag)"
             : "Reddit API (OAuth)",
@@ -487,8 +509,8 @@ server.addTool({
 - Account Authentication: ${client.fold(
       () => "Unknown",
       (c) =>
-        c.browserMode
-          ? `Browser cookies (${browserAuth.hasAuth() ? "loaded" : "missing"}; session not verified)`
+        c.isSession
+          ? `Browser session cookies (${c.hasSessionCookie() ? "loaded" : "missing"}; session not verified)`
           : c.keyless
             ? "Not configured"
             : "OAuth",
@@ -849,7 +871,7 @@ ${formattedPost.bestTimeToEngage}${archiveDisclaimer(client, post)}`
 server.addTool({
   name: "get_top_posts",
   description:
-    "Get the top-scoring posts from a subreddit — or from the authenticated home feed if no subreddit is given — within a time window (hour…all). Read-only. Browser mode reads the newest available archived posts directly from Arctic Shift; live ranking and ranking time filters are unavailable. Other modes work without credentials via RSS (titles and links only, no scores); if RSS fails, it falls back to the Arctic Shift archive's newest posts, which have no ranking. Returns a page of posts plus an `after` cursor. This is a shortcut for the 'top' sort; use browse_subreddit for hot/new/rising/controversial, or search_reddit to find posts by keyword.",
+    "Get the top-scoring posts from a subreddit — or from the authenticated home feed if no subreddit is given — within a time window (hour…all). Read-only. Browser/session mode reads live rankings via OAuth bearer minted from cookies and falls back to the Arctic Shift archive on HTTP 403. Other modes work without credentials via RSS or Arctic Shift. Returns a page of posts plus an `after` cursor. This is a shortcut for the 'top' sort; use browse_subreddit for hot/new/rising/controversial, or search_reddit to find posts by keyword.",
   annotations: {
     title: "Get Top Posts",
     readOnlyHint: true,
@@ -924,7 +946,7 @@ ${postSummaries}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
 server.addTool({
   name: "browse_subreddit",
   description:
-    "Browse a subreddit — or the authenticated home feed when no subreddit is given — by sort order: hot, new, top, rising, or controversial. Read-only. Browser mode reads the newest available archived posts directly from Arctic Shift; live ranking and ranking time filters are unavailable. Other modes work without credentials via RSS (titles and links only, no scores); if RSS fails, it falls back to the Arctic Shift archive's newest posts, which have no ranking. `time_filter` applies only to the top and controversial sorts. Returns a page of posts plus an `after` cursor. Use get_top_posts as a shortcut for the top sort, or search_reddit to find posts by keyword rather than by feed order.",
+    "Browse a subreddit — or the authenticated home feed when no subreddit is given — by sort order: hot, new, top, rising, or controversial. Read-only. Browser/session mode reads live rankings via OAuth bearer minted from cookies and falls back to the Arctic Shift archive on HTTP 403 (e.g. sort='new' on datacenter IPs). Other modes work without credentials via RSS or Arctic Shift. `time_filter` applies only to the top and controversial sorts. Returns a page of posts plus an `after` cursor. Use get_top_posts as a shortcut for the top sort, or search_reddit to find posts by keyword rather than by feed order.",
   annotations: {
     title: "Browse Subreddit",
     readOnlyHint: true,
@@ -1106,7 +1128,7 @@ ${ruleList}${archiveDisclaimer(client, rules)}`
 server.addTool({
   name: "get_post_flairs",
   description:
-    "List a subreddit's selectable link flairs (flair text + flair_id) for use with create_post. Unavailable in browser archive mode. Read-only, but requires browser cookies or OAuth user credentials; many subreddits expose flairs only to members, so this can 403 or return empty without credentials. Pass a returned flair_id (and flair_text for text-editable flairs) to create_post. For the subreddit's posting rules use get_subreddit_rules instead.",
+    "List a subreddit's selectable link flairs (flair text + flair_id) for use with create_post. Read-only, requires browser/session cookies or OAuth credentials; many subreddits expose flairs only to members, so this can 403 or return empty without permission. Pass a returned flair_id (and flair_text for text-editable flairs) to create_post. For the subreddit's posting rules use get_subreddit_rules instead.",
   annotations: {
     title: "Get Post Flairs",
     readOnlyHint: true,
@@ -1146,7 +1168,7 @@ Pass the desired \`flair_id\` to \`create_post\`.`
 server.addTool({
   name: "get_trending_subreddits",
   description:
-    "Get the subreddits Reddit is currently featuring as trending/popular. Unavailable in browser archive mode. Read-only, no parameters; requires browser cookies or OAuth credentials. Returns a list of subreddit names that changes through the day (cached briefly server-side). To find subreddits by keyword instead of by trend, use search_reddit with type='sr'.",
+    "Get the subreddits Reddit is currently featuring as trending/popular. Read-only, no parameters; requires browser/session cookies or OAuth credentials. Returns a list of subreddit names that changes through the day (cached briefly server-side). To find subreddits by keyword instead of by trend, use search_reddit with type='sr'.",
   annotations: {
     title: "Get Trending Subreddits",
     readOnlyHint: true,
@@ -1170,7 +1192,7 @@ ${trendingSubreddits.map((subreddit, index) => `${index + 1}. r/${subreddit}`).j
 server.addTool({
   name: "search_reddit",
   description:
-    "Search Reddit for posts — or subreddits/users via `type` — optionally scoped to one subreddit, with sort and time filters. Read-only. Browser-mode public reads go directly to the Arctic Shift archive and name the source. Without credentials it uses the Arctic Shift archive, which needs `subreddit` for post search, matches subreddit names by prefix, cannot search users, and omits scores and comment counts. Returns a page of results (title, subreddit, author, score, comments, link) plus an `after` cursor for paging. Use this to find content by keyword; use browse_subreddit / get_top_posts to list a known subreddit's feed instead.",
+    "Search Reddit for posts — or subreddits/users via `type` — optionally scoped to one subreddit, with sort and time filters. Read-only. Browser/session mode searches live Reddit (including global search) via an Android OAuth bearer minted from cookies, falling back to the Arctic Shift archive on HTTP 403. Without credentials it uses the Arctic Shift archive, which needs `subreddit` for post search, matches subreddit names by prefix, cannot search users, and omits scores and comment counts. Returns a page of results (title, subreddit, author, score, comments, link) plus an `after` cursor for paging. Use this to find content by keyword; use browse_subreddit / get_top_posts to list a known subreddit's feed instead.",
   annotations: {
     title: "Search Reddit",
     readOnlyHint: true,
