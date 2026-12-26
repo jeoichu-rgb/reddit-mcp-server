@@ -224,6 +224,23 @@ describe("browser / web-session authentication", () => {
     expect(mints).toBe(2)
   })
 
+  it("browses the personalized home feed via /best.json", async () => {
+    fetchMock.mockImplementation(async (input: string) => {
+      if (input === "https://accounts.reddit.com/api/access_token") {
+        return new Response(JSON.stringify({ access_token: validToken }))
+      }
+      if (input.startsWith("https://oauth.reddit.com/best.json?")) {
+        return new Response(JSON.stringify(listing))
+      }
+      return new Response("unexpected", { status: 500 })
+    })
+
+    const page = (await client.browseSubreddit("", "best")).orThrow()
+    expect(page.items).toEqual([])
+    expect(client.isArchiveResult(page)).toBe(false)
+    expect(fetchMock.mock.calls[1][0]).toContain("https://oauth.reddit.com/best.json?")
+  })
+
   it("keeps unauthenticated auto mode on the archive path", () => {
     const anonymous = new RedditClient({ clientId: "", clientSecret: "", userAgent: "CookieTest/1.0" })
     expect(anonymous.keyless).toBe(true)

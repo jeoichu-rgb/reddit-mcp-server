@@ -1060,7 +1060,7 @@ export class RedditClient {
     limit: number = 10,
     after?: string,
   ): Promise<Either<RedditError, Page<RedditPost>>> {
-    const validSorts = ["hot", "new", "top", "rising", "controversial"]
+    const validSorts = ["best", "hot", "new", "top", "rising", "controversial"]
     if (!validSorts.includes(sort)) {
       return Left(new ValidationError(`Invalid sort "${sort}". Valid options are: ${validSorts.join(", ")}`))
     }

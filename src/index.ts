@@ -946,7 +946,7 @@ ${postSummaries}${nextPageHint(page.after)}${sourceDisclaimer(page)}`
 server.addTool({
   name: "browse_subreddit",
   description:
-    "Browse a subreddit — or the authenticated home feed when no subreddit is given — by sort order: hot, new, top, rising, or controversial. Read-only. Browser/session mode reads live rankings via OAuth bearer minted from cookies and falls back to the Arctic Shift archive on HTTP 403 (e.g. sort='new' on datacenter IPs). Other modes work without credentials via RSS or Arctic Shift. `time_filter` applies only to the top and controversial sorts. Returns a page of posts plus an `after` cursor. Use get_top_posts as a shortcut for the top sort, or search_reddit to find posts by keyword rather than by feed order.",
+    "Browse a subreddit — or the authenticated home feed when no subreddit is given — by sort order: best, hot, new, top, rising, or controversial. Use sort='best' with no subreddit for the personalized home feed matching the Reddit app/website default. Read-only. Browser/session mode reads live rankings via OAuth bearer minted from cookies and falls back to the Arctic Shift archive on HTTP 403 (e.g. sort='new' on datacenter IPs). Other modes work without credentials via RSS or Arctic Shift. `time_filter` applies only to the top and controversial sorts. Returns a page of posts plus an `after` cursor. Use get_top_posts as a shortcut for the top sort, or search_reddit to find posts by keyword rather than by feed order.",
   annotations: {
     title: "Browse Subreddit",
     readOnlyHint: true,
@@ -960,10 +960,10 @@ server.addTool({
         "Subreddit to browse, without the r/ prefix (e.g. 'news'). Omit to use the authenticated home feed (requires credentials).",
       ),
     sort: z
-      .enum(["hot", "new", "top", "rising", "controversial"])
+      .enum(["best", "hot", "new", "top", "rising", "controversial"])
       .default("hot")
       .describe(
-        "Feed ordering: 'hot' (default), 'new', 'rising', 'top', or 'controversial'. 'top'/'controversial' honor `time_filter`.",
+        "Feed ordering: 'best' (personalized home feed / default app feed), 'hot' (default), 'new', 'rising', 'top', or 'controversial'. 'top'/'controversial' honor `time_filter`.",
       ),
     time_filter: z
       .enum(["hour", "day", "week", "month", "year", "all"])

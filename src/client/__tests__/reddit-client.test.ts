@@ -1935,7 +1935,7 @@ describe("RedditClient", () => {
       if (result.isLeft()) {
         expect(result.value._tag).toBe("ValidationError")
         expect(result.value.message).toBe(
-          'Invalid sort "bogus". Valid options are: hot, new, top, rising, controversial',
+          'Invalid sort "bogus". Valid options are: best, hot, new, top, rising, controversial',
         )
       }
     })
